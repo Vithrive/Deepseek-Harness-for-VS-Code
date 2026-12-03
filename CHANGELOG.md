@@ -2,6 +2,22 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.1.4 —— 自动连接 systemd 等外部启动的 dsh
+
+**忠实窗口（面板）**
+
+- **外部启动的 dsh 不再需要重启**：当 dsh 由 systemd 等本扩展之外的方式启动（如 `systemctl --user start dsh-web.service`）且启用浏览器认证时，扩展此前只能提示「重启 dsh web」或手动粘贴认证链接。现在新增令牌发现：按「监听端口 → PID → `/proc/<pid>/cgroup` 服务单元 → `journalctl`」读取该进程启动时打印的 `dsh web: http://…?token=…` 行，与扩展自己捕获 stdout 走同一条 `learnDshToken` 路径，交给受管认证代理换取 Cookie。**不重启 dsh、不中断任务**。
+- **触发条件与安全边界**：仅 Linux、仅目标为回环地址、仅当代理尚未取得 Cookie 且上游确需认证时尝试；用户级 unit 用 `journalctl --user`，不读取其他用户的 journal；按 `_PID` 精确定位当前实例，15 秒冷却防抖，并发视图复用同一次探测；失败时保持原有「重启并自动认证 / 粘贴认证链接」引导。
+- **兼容兜底**：`ss` 不可用时回退 `lsof -t`；`_PID` 过滤不到时按 unit grep（兼容 ExecStart 套 shell）；旧版 `journalctl` 不支持 `-g` 时回退按 unit 读取最近 5000 行；非 systemd（普通终端 / 本扩展启动 / 桌面版）完全不受影响。
+- **配置项**：`dshPanel.discoverServiceToken`（默认 `true`）可关闭 journal 探测。
+- 「在浏览器中打开」在无令牌时也会先尝试同样的发现，再决定是否携带令牌。
+
+**测试**
+
+- 新增 `service-token-discovery`（19 项断言）：`ss` / `lsof` PID 解析，cgroup 用户级 / 系统级 / 普通 scope / cgroup v1 格式，journalctl 多条启动行取最后一条、按 PID 读取时取启动行、忽略无令牌启动行、兼容 journal 前缀行；
+- `auth-proxy`（21）、`remote-auth-proxy`（28）、`remote-mode`（34）、`config-sanitize`（14）全部通过；
+- 实机验证：在 `systemctl --user` 启动的 dsh 0.2.2-rc.5 上，发现函数返回当前认证链接，`/?token=` 换取 Cookie 返回 303。
+
 ## 1.1.3 —— 配套插件防清理（Issue #31）+ 文件链接 anchor 兜底（Issue #32）
 
 **忠实窗口（面板）**

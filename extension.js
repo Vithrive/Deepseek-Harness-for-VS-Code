@@ -45,6 +45,13 @@ let dshNoOpenSupported;
 let lastAuthPromptAt = 0;
 // 标签页模式的重载函数（供认证引导完成后重新渲染标签页）。
 let tabReloadFn = null;
+// 外部已运行 dsh（如 systemd 服务）的令牌发现：目标键 + 上次探测时间（冷却）。
+let lastServiceTokenProbeAt = 0;
+let lastServiceTokenProbeTarget = '';
+// 并发去重：多个视图 / API 同时触发发现时只探测一次（按目标地址区分）。
+let serviceTokenProbePromise = null;
+let serviceTokenProbeTarget = '';
+const SERVICE_TOKEN_PROBE_COOLDOWN_MS = 15000;
 
 /**
  * 读取配置。
@@ -766,6 +773,182 @@ function learnDshToken(tokenOrUrl) {
   return true;
 }
 
+// ── 外部已运行 dsh 的启动令牌发现（Linux / systemd）──
+//
+// dsh 的进程启动令牌只存在于内存，并随启动打印到 stdout（形如
+// `dsh web: http://127.0.0.1:3080/?token=…`）。由 systemd 等本扩展之外的
+// 方式启动时，扩展拿不到该 stdout；但 systemd 会把它收进 journal。这里按
+// 「监听端口 → PID → /proc/<pid>/cgroup 服务单元 → journalctl」取回当前进程
+// 打印的认证链接，交给受管认证代理换 Cookie——不重启 dsh，也不中断任务。
+
+/** 从 `ss -ltnp` 输出中提取监听进程 PID（没有则 null）。 */
+function parseSsListeningPid(stdout) {
+  const m = String(stdout || '').match(/\bpid=(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+/** 从 `lsof -t` 输出中提取 PID 列表。 */
+function parseLsofListeningPids(stdout) {
+  return String(stdout || '')
+    .split(/\s+/)
+    .map((s) => Number(s))
+    .filter((n) => Number.isInteger(n) && n > 0);
+}
+
+/**
+ * 从 /proc/<pid>/cgroup 识别所属 systemd 服务单元。
+ * 例：0::/user.slice/user-1000.slice/user@1000.service/app.slice/dsh-web.service
+ * → { unit: 'dsh-web.service', user: true }
+ * @param {string} text
+ * @returns {{unit: string, user: boolean} | null}
+ */
+function parseSystemdServiceFromCgroup(text) {
+  const lines = String(text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const line = lines.length ? lines[lines.length - 1] : '';
+  const m = line.match(/\/([^/\s]+\.service)$/);
+  if (!m) return null;
+  // user@<uid>.service 之下是用户级 unit（journalctl --user）；否则按系统级处理。
+  const user = /\/user@[^/]+\.service(?:\/|$)/.test(line) || /(?:^|:)\/user\.slice\//.test(line);
+  return { unit: m[1], user };
+}
+
+/**
+ * 从 journalctl 输出中取一条带令牌的 `dsh web: <url>` 行。
+ * @param {string} stdout
+ * @param {boolean} [fromEnd] true（默认）= 取最后一条（按单元读取、可能跨多次启动）；
+ *   false = 取第一条（按 _PID 精确读取，当前进程的启动行一定在最前）。
+ */
+function extractDshAuthUrlFromJournal(stdout, fromEnd = true) {
+  const lines = String(stdout || '').split(/\r?\n/);
+  if (!fromEnd) {
+    for (const line of lines) {
+      const m = line.match(/dsh web:\s*(\S+)/);
+      if (m && extractTokenParam(m[1])) return m[1];
+    }
+    return null;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = lines[i].match(/dsh web:\s*(\S+)/);
+    if (m && extractTokenParam(m[1])) return m[1];
+  }
+  return null;
+}
+
+/** 读取端口上的监听 PID（Linux；ss 优先，lsof 兜底）。 */
+async function findListeningPidForPort(port) {
+  if (process.platform !== 'linux') return null;
+  try {
+    const out = await runCommandOutput('ss', ['-ltnp', `sport = :${port}`], 4000);
+    const pid = parseSsListeningPid(out);
+    if (pid) return pid;
+  } catch { /* ss 不存在或不可用 */ }
+  try {
+    const out = await runCommandOutput('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], 4000);
+    const pid = parseLsofListeningPids(out)[0];
+    if (pid) return pid;
+  } catch { /* lsof 不存在或不可用 */ }
+  return null;
+}
+
+/** 从 journalctl 读取指定 PID 打印的认证链接（-g 精确取行；多级兜底到单元日志）。 */
+async function readJournalDshAuthUrl(svc, pid) {
+  const userArgs = svc.user ? ['--user'] : [];
+  try {
+    const out = await runCommandOutput('journalctl', [
+      ...userArgs,
+      `_PID=${pid}`,
+      '-o', 'cat', '--no-pager',
+      '-g', 'dsh web:'
+    ], 5000);
+    // _PID 已限定为当前进程：启动行是第一条，后续若出现同形日志也不会被误取。
+    const url = extractDshAuthUrlFromJournal(out, false);
+    if (url) return url;
+  } catch { /* journalctl 过旧不支持 -g，或当前用户无权读取该 journal */ }
+  try {
+    // 兜底 1：按服务单元 grep（兼容 ExecStart 套了 shell、_PID 与 dsh 进程不同的情况）。
+    const out = await runCommandOutput('journalctl', [
+      ...userArgs,
+      '-u', svc.unit,
+      '-o', 'cat', '--no-pager',
+      '-g', 'dsh web:'
+    ], 5000);
+    const url = extractDshAuthUrlFromJournal(out);
+    if (url) return url;
+  } catch { /* 同上 */ }
+  try {
+    // 兜底 2：很旧的 journalctl 没有 -g，只能按单元读取最近日志尾部。
+    const out = await runCommandOutput('journalctl', [
+      ...userArgs,
+      '-u', svc.unit,
+      '-o', 'cat', '--no-pager',
+      '-n', '5000'
+    ], 8000);
+    return extractDshAuthUrlFromJournal(out);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 发现外部已运行 dsh 的启动认证链接（仅 Linux 本地回环目标）。
+ * 仅当拿不到启动令牌、上游确需认证时才会触发；15 秒冷却 + 并发去重。
+ * @param {string} [targetUrl]
+ * @returns {Promise<string|null>} 带令牌的认证 URL；失败返回 null（保持原引导）。
+ */
+async function discoverServiceAuthToken(targetUrl = getUrl()) {
+  if (process.platform !== 'linux') return null;
+  try {
+    if (!cfg().get('dshPanel.discoverServiceToken', true)) return null;
+  } catch { /* 配置读取失败时保持启用 */ }
+  let u;
+  try { u = new URL(targetUrl); } catch { return null; }
+  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname)) return null;
+  const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+  const key = `${u.hostname}:${port}`;
+  // 同一目标的探测已在路上：直接复用它，避免并发视图各自判定「无令牌」。
+  if (serviceTokenProbePromise && serviceTokenProbeTarget === key) return serviceTokenProbePromise;
+  const now = Date.now();
+  if (key === lastServiceTokenProbeTarget && now - lastServiceTokenProbeAt < SERVICE_TOKEN_PROBE_COOLDOWN_MS) {
+    return null;
+  }
+  serviceTokenProbeTarget = key;
+  lastServiceTokenProbeTarget = key;
+  lastServiceTokenProbeAt = now;
+  const probe = (async () => {
+    const pid = await findListeningPidForPort(port);
+    if (!pid) return null;
+    let cgroup;
+    try { cgroup = await fs.promises.readFile(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; }
+    const svc = parseSystemdServiceFromCgroup(cgroup);
+    if (!svc) return null;
+    return readJournalDshAuthUrl(svc, pid);
+  })();
+  serviceTokenProbePromise = probe;
+  try {
+    return await probe;
+  } finally {
+    if (serviceTokenProbePromise === probe) serviceTokenProbePromise = null;
+  }
+}
+
+/**
+ * 代理尚未换到 Cookie 时，尝试从外部 dsh 的 systemd journal 发现启动令牌并重试。
+ * 与「粘贴认证链接」走同一条学习路径：缓存令牌并触发代理预换 Cookie。
+ * @param {object|null} proxy
+ * @returns {Promise<boolean>} 是否已取得基础来源 Cookie
+ */
+async function tryDiscoverServiceToken(proxy) {
+  if (!proxy) return false;
+  if (proxy.hasCookieForBase()) return true;
+  // 只有上游确实要求认证时才探测：旧版 dsh（200）不读 journal，避免无谓调用。
+  if ((await proxy.probeIndexStatus()) !== 401) return false;
+  const authUrl = await discoverServiceAuthToken(getUrl());
+  if (!authUrl) return false;
+  if (!learnDshToken(authUrl)) return false;
+  await proxy.waitAuthed(8000);
+  return proxy.hasCookieForBase();
+}
+
 /**
  * 确保本地受管认证代理已启动（127.0.0.1 随机端口，仅本机可访问）。
  * 目标非回环地址、或真远程场景被 dshPanel.remoteAuthProxy 关闭时返回 null（维持原直连行为）。
@@ -1228,6 +1411,8 @@ async function resolvePanelTarget(isTab) {
   let displayUrl = null;
   if (proxy) {
     await proxy.waitAuthed(8000);
+    // 拿不到启动令牌（dsh 由 systemd 等外部方式启动）时，尝试从服务日志发现。
+    if (!proxy.hasCookieForBase()) await tryDiscoverServiceToken(proxy);
     if (proxy.hasCookieForBase()) {
       displayUrl = isTab ? proxy.urlForTab() : proxy.baseUrl();
       // 端到端就绪确认：代理链路（注入 Cookie → 上游 → 回包）拿到 200 才交给
@@ -1337,6 +1522,7 @@ async function apiBase() {
     if (proxy) {
       // Cookie 可能尚未换发完成（dsh 刚启动）：短暂等待，避免打到裸地址吃 401。
       await proxy.waitAuthed(5000);
+      if (!proxy.hasCookieForBase()) await tryDiscoverServiceToken(proxy);
       if (proxy.hasCookieForBase()) {
         return proxy.baseUrl();
       }
@@ -1354,6 +1540,11 @@ async function apiBase() {
 async function resolveBrowserUrl() {
   let url = getUrl();
   const proxy = await ensureAuthProxy();
+  // 外部启动的 dsh：浏览器打开前也尝试从 systemd journal 取回当前令牌。
+  if (!dshLaunchToken && !(proxy && proxy.token())) {
+    const discovered = await discoverServiceAuthToken(url);
+    if (discovered) learnDshToken(discovered);
+  }
   if (proxy && proxy.token()) {
     url = proxy.authenticatedUrl();
   } else if (dshLaunchToken) {
@@ -4603,6 +4794,12 @@ module.exports.__internals = {
   ensureAuthProxy,
   learnDshToken,
   extractTokenParam,
+  parseSsListeningPid,
+  parseLsofListeningPids,
+  parseSystemdServiceFromCgroup,
+  extractDshAuthUrlFromJournal,
+  discoverServiceAuthToken,
+  tryDiscoverServiceToken,
   apiBase,
   normAuthority,
   startDshAndWaitReady,

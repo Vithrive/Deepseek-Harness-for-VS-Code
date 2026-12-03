@@ -13,6 +13,14 @@
 
 ## 🆕 最近版本新增功能
 
+### v1.1.4 —— 自动连接 systemd 等外部启动的 dsh（2026-12）
+
+- **无需再重启你已有的 dsh 服务**：当 `dsh web` 由本扩展之外的方式启动（典型：`systemctl --user start dsh-web.service`）且启用了浏览器认证时，扩展会按「监听端口 → PID → `/proc/<pid>/cgroup` 服务单元 → `journalctl`」读取该进程启动时打印的 `dsh web: http://…?token=…` 认证链接，交给受管认证代理换取 Cookie，面板与 Copilot 桥接直接可用——不重启 dsh、不中断正在运行的任务。
+- **只读、仅本地、失败不打扰**：只在 Linux + 回环目标 + 面板确实返回 401 且扩展没有可用令牌时触发；只读取当前用户可访问的 journal（用户级 unit 用 `journalctl --user`），15 秒冷却并按 PID 精确定位当前实例；探测失败时完全回落到原有「重启 / 粘贴认证链接」引导。
+- **配置项**：`dshPanel.discoverServiceToken`（默认 `true`）可关闭 journal 探测。
+- **适配性**：`ss` 缺失时回退 `lsof`；旧版 `journalctl` 不支持 `-g` 时回退按服务单元读取最近日志；非 systemd 启动的实例保持原行为。
+- **测试**：新增 `service-token-discovery` 19 项断言（ss/lsof PID 解析、cgroup 用户级/系统级/scope/v1 格式、journal 多条启动行取最后一条、按 PID 读取时取启动行、无令牌/无启动行忽略）；`auth-proxy` / `remote-auth-proxy` / `remote-mode` / `config-sanitize` 全部通过。
+
 ### v1.1.3 —— 配套插件防清理（Issue #31）+ 文件链接 anchor 兜底（Issue #32，2026-11）
 
 - **配套插件不再被 `dsh plugin` 命令悄悄清掉（Issue #31）**：扩展会往 profile 的 `node_modules` 写三个配套插件（`dsh-webview-clipboard` / `dsh-vscode-file-links` / `dsh-vscode-open-external`），但它们此前不在 profile `dependencies` 里，`pnpm`（`dsh plugin add/install` 的底层）有把它们当 extraneous 移进 `node_modules/.ignored` 的风险——dsh 启动时于是静默跳过这些 bundle，文件链接跳转、剪贴板中继、`window.open` 重定向全部悄悄失效。现在：
@@ -176,7 +184,7 @@ dsh `0.1.2-rc` 起为 Web GUI 启用了浏览器认证：每次 `dsh web` 启动
 - 由扩展启动 dsh 时，自动捕获其 stdout 打印的认证链接，并在本机 `127.0.0.1` 随机端口启动一个**受管认证代理**：由代理完成令牌 → Cookie 换发，之后给每个转发请求（页面、API、WebSocket）注入凭据，面板与 Copilot 桥接全部改走代理；
 - 令牌会缓存到 VS Code 全局状态：其他窗口 / 重载 VS Code 后，只要 dsh 实例没变，依然静默认证；
 - 启动 dsh 时默认附加 `--no-open`，不再弹出系统浏览器（需要旧行为时打开 `dshPanel.openSystemBrowser`）；
-- 如果 dsh 是**在本扩展之外启动**的（拿不到它的令牌），首次打开面板会提示一次，二选一：「重启并自动认证（推荐）」由扩展接管 dsh，此后恢复完全静默；或把终端里 `dsh web:` 打印的认证链接整行粘贴进来；
+- 如果 dsh 是**在本扩展之外启动**的（拿不到它的令牌）：Linux 下若它由 systemd 管理（如 `systemctl --user start dsh-web.service`），扩展会按「监听端口 → PID → cgroup 服务单元 → journalctl」从该进程的 journal 里读取启动时打印的认证链接，交给受管代理换取 Cookie，**不重启 dsh、不中断正在运行的任务**；可用 `dshPanel.discoverServiceToken` 关闭该探测。其他情况首次打开面板会提示一次，二选一：「重启并自动认证（推荐）」由扩展接管 dsh，此后恢复完全静默；或把终端里 `dsh web:` 打印的认证链接整行粘贴进来；
 - 「在浏览器中打开」按钮会自动携带当前令牌，系统浏览器可正常换取自己的 Cookie；Remote-SSH / Dev Containers 下该地址同样经端口转发后再打开（否则打开的是**客户端本机**的 127.0.0.1，而不是服务器上的 DSH）；
 - 真远程（Remote-SSH / Dev Containers）场景同样启用代理（v1.0.2 起）：代理只监听服务器回环，再经 `vscode.env.asExternalUri` 把端口转发到客户端供面板加载；扩展自身的 `/api` 调用留在服务器侧直连代理。共享服务器上的安全说明见下文「远程服务器场景」；
 
