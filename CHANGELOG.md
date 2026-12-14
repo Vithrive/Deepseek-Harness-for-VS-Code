@@ -2,6 +2,12 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.1.5 —— 修复 DSH 0.3.0 面板跨站导航（Issue #40）
+
+- 修复 DSH 0.3.0-rc.1 中，认证代理将 VS Code iframe 导航的跨站标记转发给上游，导致面板首页返回 `403 forbidden`。
+- 仅为扩展创建的面板 iframe 生成高熵随机能力；代理仅在能力有效、目标是根路径且请求是跨站 iframe GET 导航时移除该标记，转发前去除能力参数。其他请求仍保留原有 Host、Origin、Fetch Metadata 等上游检查；文档响应禁用缓存及 Referer。
+- 新增真实代理的跨站导航、恶意请求和 WebSocket 围栏回归测试，并在隔离的真实 DSH 0.3.0-rc.1 中验证未授权导航为 403、授权面板导航为 200。
+
 ## 1.1.4 —— 修复 Copilot 桥接历史轮询（Issue #39）
 
 - 修复 DSH 的 `session/page` 游标越界错误文案变化后，扩展未识别最新游标、错误回退至旧 `session.history` 接口，导致 Copilot Chat 无法读取任务结果的问题。

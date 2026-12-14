@@ -860,6 +860,10 @@ function createAuthProxy(targetUrl, options) {
     const remoteMode = !!(options && options.remote);
     // 扩展自身访问代理的共享密钥（远程模式下无密钥只能靠客户端 authority 白名单）。
     const proxyKey = crypto.randomBytes(24).toString('base64url');
+    // iframe 首次跨站导航的专用能力：不能仅凭 Host 或跨站请求头放行，
+    // 否则任意网页都可能借代理注入的认证 Cookie 绕过 DSH 的浏览器围栏。
+    const embedKey = crypto.randomBytes(32).toString('base64url');
+    const embedParam = '__dsh_vscode_embed';
     const clientAuthorities = new Set(); // 已转发给客户端的 authority（远程模式白名单）
     const cookies = new Map(); // authority -> 'name=value'
     const exchanges = new Map(); // authority -> Promise（并发去重）
@@ -967,11 +971,31 @@ function createAuthProxy(targetUrl, options) {
       });
     }
 
+    /** 只有持有随机能力的 iframe 导航可移除跨站标记；其余请求保留上游围栏。 */
+    function embedNavigation(req) {
+      let url;
+      try { url = new URL(req.url, 'http://proxy.invalid'); } catch { return { allowed: false, hasParam: false, path: req.url }; }
+      const keys = url.searchParams.getAll(embedParam);
+      if (!keys.length) return { allowed: false, hasParam: false, path: req.url };
+      url.searchParams.delete(embedParam); // 能力不能泄漏到上游 DSH 或其访问日志
+      const supplied = Buffer.from(keys[0]);
+      const expected = Buffer.from(embedKey);
+      const authority = normAuthority(req.headers.host);
+      const validAuthority = remoteMode ? clientAuthorities.has(authority)
+        : authority === `127.0.0.1:${port}` || authority === `localhost:${port}`;
+      const allowed = validAuthority && url.pathname === '/' && keys.length === 1
+        && supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)
+        && req.method === 'GET' && req.headers['sec-fetch-site'] === 'cross-site'
+        && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'iframe';
+      return { allowed, hasParam: true, path: url.pathname + url.search };
+    }
+
     /** 清理 hop-by-hop 头，注入 Host/Cookie 后转发。 */
-    function buildForwardHeaders(req, authority, cookieValue) {
+    function buildForwardHeaders(req, authority, cookieValue, embedAllowed) {
       const headers = { ...req.headers };
       delete headers.host;
       delete headers.cookie;
+      if (embedAllowed) delete headers['sec-fetch-site'];
       for (const h of ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailers', 'transfer-encoding', 'upgrade']) {
         delete headers[h];
       }
@@ -983,6 +1007,7 @@ function createAuthProxy(targetUrl, options) {
     /** 普通 HTTP 转发（含 401 自动重换重试一次）。 */
     async function forward(req, res) {
       const authority = normAuthority(req.headers.host) || `127.0.0.1:${port}`;
+      const embed = embedNavigation(req);
       let cookie = cookies.get(authority) || null;
       if (!cookie && token) cookie = await exchangeFor(authority);
       let status = await attempt(cookie);
@@ -1001,9 +1026,9 @@ function createAuthProxy(targetUrl, options) {
             upstream = http.request({
               hostname: target.hostname,
               port: targetPort,
-              path: req.url,
+              path: embed.path,
               method: req.method,
-              headers: buildForwardHeaders(req, authority, cookieValue)
+              headers: buildForwardHeaders(req, authority, cookieValue, embed.allowed)
             }, (ures) => {
               if (ures.statusCode === 401) {
                 ures.resume();
@@ -1014,6 +1039,11 @@ function createAuthProxy(targetUrl, options) {
               delete outHeaders['set-cookie'];
               delete outHeaders['transfer-encoding'];
               delete outHeaders['connection'];
+              // 文档 URL 含能力值，不允许导航到其他站点时作为 Referer 泄漏。
+              if (embed.hasParam) {
+                outHeaders['referrer-policy'] = 'no-referrer';
+                outHeaders['cache-control'] = 'no-store';
+              }
               res.writeHead(ures.statusCode || 502, outHeaders);
               ures.pipe(res);
               ures.on('end', () => finish(ures.statusCode || 0));
@@ -1046,6 +1076,8 @@ function createAuthProxy(targetUrl, options) {
         return;
       }
       const authority = normAuthority(req.headers.host) || `127.0.0.1:${port}`;
+      // 即使能力被错误用于 WebSocket，也不能将它转发给上游或清理跨站标记。
+      const path = embedNavigation(req).path;
       const cookie = cookies.get(authority) || null;
       const headers = { ...req.headers };
       headers.host = authority;
@@ -1053,7 +1085,7 @@ function createAuthProxy(targetUrl, options) {
       const upstream = http.request({
         hostname: target.hostname,
         port: targetPort,
-        path: req.url,
+        path,
         method: req.method,
         headers
       });
@@ -1123,6 +1155,12 @@ function createAuthProxy(targetUrl, options) {
         port: () => port,
         remoteMode: () => remoteMode,
         baseUrl: () => `http://127.0.0.1:${port}`,
+        /** 仅供受信 VS Code 面板嵌入；不要用于普通浏览器链接或日志。 */
+        embedUrl: (url) => {
+          const u = new URL(url);
+          u.searchParams.set(embedParam, embedKey);
+          return u.toString();
+        },
         urlForTab: () => {
           const u = new URL(`http://127.0.0.1:${port}`);
           u.hostname = 'localhost';
@@ -1226,10 +1264,12 @@ function probeDirectIndexStatus(timeoutMs = 4000) {
 async function resolvePanelTarget(isTab) {
   const proxy = await ensureAuthProxy();
   let displayUrl = null;
+  let usingProxy = false;
   if (proxy) {
     await proxy.waitAuthed(8000);
     if (proxy.hasCookieForBase()) {
       displayUrl = isTab ? proxy.urlForTab() : proxy.baseUrl();
+      usingProxy = true;
       // 端到端就绪确认：代理链路（注入 Cookie → 上游 → 回包）拿到 200 才交给
       // iframe，避免 dsh 半就绪（端口已监听但插件/连接未加载完）导致首次加载失败。
       const deadline = Date.now() + 6000;
@@ -1264,7 +1304,7 @@ async function resolvePanelTarget(isTab) {
     // 同机他人直接扫宿主回环端口会被 403。
     try { proxy.acceptClientAuthority(new URL(clientUrl).host); } catch { /* noop */ }
   }
-  return { displayUrl: clientUrl };
+  return { displayUrl: usingProxy ? proxy.embedUrl(clientUrl) : clientUrl };
 }
 
 /**

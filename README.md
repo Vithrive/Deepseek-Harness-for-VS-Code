@@ -13,6 +13,11 @@
 
 ## 🆕 最近版本新增功能
 
+### v1.1.5 —— 修复 DSH 0.3.0 面板 forbidden（Issue #40）
+
+- 修复 DSH 0.3.0-rc.1 在受管认证代理收到 VS Code iframe 跨站导航标记时，面板首页返回 `403 forbidden` 的问题。
+- 仅对持有扩展随机能力的根页面 iframe 导航进行兼容处理；不对其他请求一概移除跨站或 Origin 标记，保留 DSH 的上游安全检查。
+
 ### v1.1.4 —— 修复 Copilot 桥接历史轮询（Issue #39）
 
 - 修复 DSH 新版返回 `session history cut X exceeds N` 时，扩展未能识别游标并错误回退到旧接口，导致 Copilot Chat 提交任务后无法读取结果的问题；同时保留对旧版 `past cursor N` 的兼容。

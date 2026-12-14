@@ -30,12 +30,12 @@ function portFree(port) {
   });
 }
 
-function getJson(port, reqPath, method, body) {
+function getJson(port, reqPath, method, body, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const agent = new http.Agent({ keepAlive: false });
     const req = http.request({
       host: '127.0.0.1', port, path: reqPath, method, agent,
-      headers: body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}
+      headers: body ? { ...extraHeaders, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : extraHeaders
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -98,7 +98,7 @@ async function main() {
       while ((idx = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, idx).replace(/\r$/, '');
         buf = buf.slice(idx + 1);
-        if (line.trim()) console.log('    | ' + line.slice(0, 160));
+        if (line.trim()) console.log('    | ' + line.replace(/([?&]token=)[^\s&]+/g, '$1[redacted]').slice(0, 160));
         const m = line.match(/dsh web:\s*(\S+)/);
         if (m && /[?&]token=/.test(m[1]) && !authLine) {
           authLine = m[1];
@@ -122,7 +122,7 @@ async function main() {
   let killedOwnChild = false; // [5] 阶段会杀掉自拉起实例，改由扩展函数拉起新实例
   try {
     const line = await authReady;
-    console.log('[2] 捕获认证链接: ' + line.slice(0, 60) + '…(token 已截断)');
+    console.log('[2] 已捕获认证链接（令牌不输出）');
 
     console.log('[3] 控制组：裸地址直连真实 dsh →');
     const direct = await getJson(PORT, '/', 'GET', null);
@@ -146,6 +146,18 @@ async function main() {
     console.log('    GET  代理 /            → ' + index.status + '（' + index.body.length + ' 字节）');
     assert.strictEqual(index.status, 200, '经代理首页应 200');
     assert.ok(index.body.length > 200, '首页应为真实前端页面');
+
+    // 这项围栏断言针对 0.3.x；显式选择该模式，避免旧版 DSH 的 E2E 误报。
+    if (process.env.DSH_ISSUE40_ONLY === '1') {
+      const iframeHeaders = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'iframe' };
+      const denied = await getJson(pport, '/', 'GET', null, iframeHeaders);
+      assert.strictEqual(denied.status, 403, '无面板能力的跨站 iframe 应被上游拒绝');
+      const embedded = new URL(proxy.embedUrl(proxy.baseUrl()));
+      const accepted = await getJson(pport, embedded.pathname + embedded.search, 'GET', null, iframeHeaders);
+      assert.strictEqual(accepted.status, 200, '持能力的跨站 iframe 应能加载真实 DSH');
+      console.log('    真实 DSH 跨站 iframe：无能力 403 / 持能力 200 ✓');
+      return;
+    }
 
     const envelope = JSON.stringify({
       type: 'client-request',
