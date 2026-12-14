@@ -13,6 +13,11 @@
 
 ## 🆕 最近版本新增功能
 
+### v1.1.4 —— 修复 Copilot 桥接历史轮询（Issue #39）
+
+- 修复 DSH 新版返回 `session history cut X exceeds N` 时，扩展未能识别游标并错误回退到旧接口，导致 Copilot Chat 提交任务后无法读取结果的问题；同时保留对旧版 `past cursor N` 的兼容。
+- 回归测试直接调用扩展的生产历史轮询函数，覆盖新旧游标文案及旧接口回退。
+
 ### v1.1.3 —— 配套插件防清理（Issue #31）+ 文件链接 anchor 兜底（Issue #32，2026-11）
 
 - **配套插件不再被 `dsh plugin` 命令悄悄清掉（Issue #31）**：扩展会往 profile 的 `node_modules` 写三个配套插件（`dsh-webview-clipboard` / `dsh-vscode-file-links` / `dsh-vscode-open-external`），但它们此前不在 profile `dependencies` 里，`pnpm`（`dsh plugin add/install` 的底层）有把它们当 extraneous 移进 `node_modules/.ignored` 的风险——dsh 启动时于是静默跳过这些 bundle，文件链接跳转、剪贴板中继、`window.open` 重定向全部悄悄失效。现在：

@@ -198,6 +198,11 @@ async function main() {
     const pgParsed = JSON.parse(pg.body);
     assert.ok(pgParsed.result && pgParsed.result.ok === true && Array.isArray(pgParsed.result.value.records), 'session/page 应返回 records：' + pg.body.slice(0, 200));
     console.log('    POST 代理 /api/session/page → ok（records=' + pgParsed.result.value.records.length + '，hasMore=' + pgParsed.result.value.hasMore + '）');
+    // 直接运行生产轮询函数，避免只验证测试代码自己的游标解析（Issue #39）。
+    const history = await ext.__internals.fetchSessionHistory('http://127.0.0.1:' + pport, newSid);
+    assert.deepStrictEqual(history.events, pgParsed.result.value.records.map((record) => record && record.event ? record.event : record),
+      '生产 fetchSessionHistory 应返回真实 session/page 的事件');
+    console.log('    生产 fetchSessionHistory → ' + history.events.length + ' 个事件 ✓');
 
     console.log('[5] 真实重启场景（与扩展「重启 dsh web」同路径）');
     const tokenBeforeRestart = proxy.token();

@@ -2,6 +2,12 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.1.4 —— 修复 Copilot 桥接历史轮询（Issue #39）
+
+- 修复 DSH 的 `session/page` 游标越界错误文案变化后，扩展未识别最新游标、错误回退至旧 `session.history` 接口，导致 Copilot Chat 无法读取任务结果的问题。
+- 同时兼容旧版 `past cursor N` 与新版 `session history cut X exceeds N`，保留旧版接口回退。
+- 新增直接调用生产 `fetchSessionHistory` 的回归测试，并让真实 DSH 端到端测试验证同一生产路径，避免只测试独立的正则表达式。
+
 ## 1.1.3 —— 配套插件防清理（Issue #31）+ 文件链接 anchor 兜底（Issue #32）
 
 **忠实窗口（面板）**

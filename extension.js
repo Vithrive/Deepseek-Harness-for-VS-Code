@@ -2849,8 +2849,9 @@ async function dshRpc(base, method, payload, timeoutMs) {
  * 拉取 DSH 会话历史（供流式回放轮询）。
  * 新版 dsh（0.1.2-rc.x）端点改名为 session/page，入参变为
  * { address: {kind:'session', sessionId}, throughSeq, maxMessages }，其中
- * throughSeq 不可超过会话当前游标（超出时网关报 "past cursor N" 并回带 N）。
- * 这里先用 0 探测游标，再按游标取尾部一页，并归一化为旧 { events: [...] }
+ * throughSeq 不可超过会话当前游标（超出时网关以 "past cursor N" 或
+ * "session history cut X exceeds N" 回带 N）。
+ * 这里先用超大值探测游标，再按游标取尾部一页，并归一化为旧 { events: [...] }
  * 形态；老版本 dsh 回退 session.history（{sessionId}）。
  * @param {string} base
  * @param {string} sid DSH 会话 id
@@ -2863,7 +2864,7 @@ async function fetchSessionHistory(base, sid) {
     maxMessages
   });
   try {
-    // 1) 游标探测：空会话返回 "past cursor -1"；非空会话 throughSeq=0 总是合法，
+    // 1) 游标探测：空会话的最新游标为 -1；非空会话 throughSeq=0 总是合法，
     //    但为了拿到“最新游标”，这里直接解析探测错误的 cursor 值更省一轮——
     //    因此先用一个必然越界的大值试探，从错误里解析当前游标。
     let cursor = -1;
@@ -2872,7 +2873,9 @@ async function fetchSessionHistory(base, sid) {
       // 理论不可达（MAX_SAFE_INTEGER 必然越界）；可达时说明没有游标校验，直接按 0 取。
       cursor = 0;
     } catch (e) {
-      const m = /past cursor (-?\d+)/.exec(String((e && e.message) || ''));
+      const message = String((e && e.message) || '');
+      // 0.2.2-rc.4+ 使用 "session history cut X exceeds N"；N 才是最新游标。
+      const m = /past cursor (-?\d+)/.exec(message) || /session history cut -?\d+ exceeds (-?\d+)/.exec(message);
       if (!m) throw e;
       cursor = parseInt(m[1], 10);
       if (!Number.isFinite(cursor)) cursor = -1;
