@@ -3631,7 +3631,9 @@ function lmMessageText(m) {
   // 助手消息：剥掉我们上一轮发出的「⏳ 已提交给 DeepSeek Harness…」占位前缀，
   // 避免它作为对话上下文回传给 DSH（保留其后真正的回答内容）
   {
-    const marker = DSH_ANSWER_MARKER;
+    // 新回答使用不可见标记；旧会话里可能还留着历史版本的可见 ⏳ 前缀，一并清理。
+    text = text.split(DSH_ANSWER_MARKER).join('');
+    const marker = LEGACY_DSH_ANSWER_MARKER;
     const mi = text.indexOf(marker);
     if (mi >= 0) {
       const nl = text.indexOf('\n\n', mi + marker.length);
@@ -3652,8 +3654,14 @@ function lmMessageText(m) {
   return '助手：' + text;
 }
 
-/** DSH 答案在 VS Code 转录里的产地标记（流式回写时作为首段文本）。 */
-const DSH_ANSWER_MARKER = '⏳ 已提交给 DeepSeek Harness';
+/**
+ * DSH 答案在 VS Code 转录里的产地标记。
+ * 使用不可见 Unicode 序列，避免把「⏳ 已提交给 DeepSeek Harness…」这类提示词留在
+ * 用户看到的回答开头；同时仍能让桥接识别哪些助手消息由 DSH 产出，做增量上下文边界。
+ * 旧版本留下的可见前缀由 LEGACY_DSH_ANSWER_MARKER 兼容清理。
+ */
+const DSH_ANSWER_MARKER = '\u200B\u2063\u200B';
+const LEGACY_DSH_ANSWER_MARKER = '⏳ 已提交给 DeepSeek Harness';
 
 /**
  * 提取单条消息的原始文本（不做任何清洗），用于产地标记检测。
@@ -3790,7 +3798,8 @@ function isDshProducedAnswer(m) {
   const role = m && m.role;
   const isAssistant = role === 'assistant' || role === 2 || role === 'Assistant';
   if (!isAssistant) return false;
-  return lmRawText(m).indexOf(DSH_ANSWER_MARKER) >= 0;
+  const raw = lmRawText(m);
+  return raw.indexOf(DSH_ANSWER_MARKER) >= 0 || raw.indexOf(LEGACY_DSH_ANSWER_MARKER) >= 0;
 }
 
 /**
@@ -3854,6 +3863,54 @@ function serializeLmMessages(messages, opts) {
     }
   }
   return out.join('\n\n');
+}
+
+/**
+ * 给 DSH 的 prompt 文本：普通续聊只发干净的当前提问，不把「用户：」前缀塞进 DSH 会话；
+ * 只有当增量/新会话需要带上历史或其他模型的回答时，才用一次明确的「历史上下文」包起来。
+ * 这样 Copilot（上下文通道）与 DSH（会话展示）两边看到的问答都更干净。
+ * @param {any[]} messages
+ * @param {{markForeignAssistant?: boolean}} [opts]
+ * @returns {string}
+ */
+function buildDshTaskText(messages, opts) {
+  const markForeign = !!(opts && opts.markForeignAssistant);
+  const blocks = [];
+  for (const m of messages || []) {
+    const s = lmMessageText(m);
+    if (!s) continue;
+    if (s.startsWith('用户：')) blocks.push({ role: 'user', text: s.slice(3) });
+    else if (s.startsWith('助手：')) blocks.push({ role: 'assistant', text: s.slice(3) });
+    else blocks.push({ role: 'context', text: s });
+  }
+  if (blocks.length === 0) return '';
+  let current = null;
+  if (blocks[blocks.length - 1].role === 'user') current = blocks.pop();
+  // 常见续聊：只有当前用户问题 → 原样发送，去掉所有桥接标签。
+  if (blocks.length === 0 && current) return current.text;
+  // 只有文件引用/记忆等上下文块、没有历史助手回答：直接拼接，不额外包一层标题。
+  if (!blocks.some((b) => b.role === 'assistant')) {
+    const plain = blocks.map((b) => b.text);
+    if (current) plain.push(current.text);
+    return plain.join('\n\n');
+  }
+  const parts = [];
+  if (blocks.length > 0) {
+    parts.push('【历史对话上下文】');
+    for (const b of blocks) {
+      if (b.role === 'assistant') {
+        parts.push((markForeign ? '【其他模型回答】\n' : '') + b.text);
+      } else if (b.role === 'user') {
+        parts.push('用户：\n' + b.text);
+      } else {
+        parts.push(b.text);
+      }
+    }
+  }
+  if (current) {
+    parts.push(parts.length > 0 ? '【当前提问】\n' + current.text : current.text);
+  }
+  return parts.join('\n\n');
 }
 
 /**
@@ -3957,10 +4014,16 @@ function applyDshEvents(events, state, progress) {
     }
     const piece = dshEventText(e, st.emitted);
     if (piece === null) continue;
+    let text = piece.text;
+    if (piece.kind === 'message') {
+      // 整段消息去外层空白：DSH 多步回答/收尾换行不要以空行或尾随空白进入 Copilot 回答。
+      text = text.trim();
+      if (!text) continue;
+    }
     st.started = true;
     // 同一个回合里多条助手消息之间补空行，避免正文粘连。
     const sep = piece.kind === 'message' && st.emitted ? '\n\n' : '';
-    progress.report(makeTextPart(sep + piece.text));
+    progress.report(makeTextPart(sep + text));
     st.emitted = true;
   }
   return st;
@@ -4027,7 +4090,6 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
   let effort = uiEffort || String(cfg().get('dshPanel.dshReasoningEffort', '') || '');
   if (EFFORT_MAP[effort]) effort = EFFORT_MAP[effort];
   if (effort && !DSH_EFFORTS.includes(effort)) effort = ''; // 无效档位 → 跟随 DSH 默认
-  const displayModel = fixed ? fixed.model : (chatModel || 'DSH 默认模型');
   const selectionKey = provider && chatModel ? (provider + '/' + chatModel + (effort ? '/' + effort : '')) : '';
   // 当前轮图片：DSH 模型支持视觉输入（图片会作为 DSH prompt 的 image part 转发）。
   // 纯图片提问没有可见文本，用占位文本保持会话映射和去重语义。
@@ -4066,6 +4128,9 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     checkDshModelDrift().catch(() => {});
 
     const fullConvText = serializeLmMessages(messages);
+    const fullTaskText = buildDshTaskText(messages, {
+      markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true)
+    });
 
     // 调试捕获：把 VS Code 交给模型的消息结构原样落盘（排查序列化问题用）
     if (cfg().get('dshPanel.debugModelMessages', false)) {
@@ -4209,11 +4274,12 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       && (entry.lastAttachSig || '') === currentAttachSig
       && (entry.pending || entry.completed)
       && entryFresh(entry, 20 * 1000)) {
+      progress.report(makeTextPart(DSH_ANSWER_MARKER));
       await replayDshAnswer(base, entry.dshSessionId, Number(cfg().get('dshPanel.chatTimeoutMs', 900000)) || 900000, progress, token);
       return;
     }
     let sid = null;
-    let taskText = fullConvText;
+    let taskText = fullTaskText;
     let isNewSession = false;
     if (entry && entry.dshSessionId && entry.workspacePath === workspacePath) {
       sid = entry.dshSessionId;
@@ -4222,13 +4288,13 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       // 切走期间其他模型的问答（外来段）+ 当前提问是 DSH 唯一缺失的信息，补发并打产地标签。
       const boundary = findDshKnownBoundary(messages, entry.lastUserText);
       if (boundary >= 0) {
-        const delta = serializeLmMessages((messages || []).slice(boundary + 1), { markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true) });
+        const delta = buildDshTaskText((messages || []).slice(boundary + 1), { markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true) });
         if (delta.trim()) taskText = delta;
       } else {
         // 兜底：找不到产地标记（历史被编辑等）→ 退化为「上次已发提问之后」的增量
         const idx = findLmUserIndex(messages, entry.lastUserText);
         if (idx >= 0) {
-          const delta = serializeLmMessages((messages || []).slice(idx + 1));
+          const delta = buildDshTaskText((messages || []).slice(idx + 1), { markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true) });
           if (delta.trim()) taskText = delta;
         }
       }
@@ -4263,7 +4329,7 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     entry.completed = false;
     entry.lastUsedAt = Date.now();
     await gContext.globalState.update(DSH_MODEL_MAP_KEY, map);
-    if (!taskText.trim()) taskText = '用户：' + currentPrompt;
+    if (!taskText.trim()) taskText = currentPrompt || '[图片]';
     // 先取事件游标（必须在提交任务之前，避免把 turn/start 一并吃掉导致流式判定失效）
     const timeoutMs = Number(cfg().get('dshPanel.chatTimeoutMs', 900000)) || 900000;
     const deadline = Date.now() + timeoutMs;
@@ -4329,7 +4395,7 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
           } catch (_) { /* 模型选择失败不阻断会话恢复，按 DSH 默认模型运行 */ }
         }
         try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
-        taskText = fullConvText || taskText;
+        taskText = fullTaskText || taskText;
         promptContent = buildLmPromptContent(taskText, currentImages);
         await submitPrompt(promptContent);
         progress.report(makeTextPart('⚠️ 原 DSH 会话已不可用，已自动创建新会话并回放本次上下文。\n\n'));
@@ -4337,7 +4403,8 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
         throw promptErr;
       }
     }
-    progress.report(makeTextPart('⏳ 已提交给 DeepSeek Harness（' + displayModel + (effort ? ' · 档位 ' + effort : '') + '）' + (isNewSession ? '（新会话）' : '（续聊）') + '，正在执行…\n\n'));
+    // 不再把「⏳ 已提交给 DeepSeek Harness…」写进用户回答；用不可见标记保留产地识别。
+    progress.report(makeTextPart(DSH_ANSWER_MARKER));
     console.log('[DeepSeek Harness] dsh 模型请求已提交，session=' + sid);
 
     while (Date.now() < deadline) {
@@ -4512,12 +4579,15 @@ async function selectModelForSession(base, sid, provider, chatModel, effort) {
  */
 const DSH_MODEL_DEFS = [
   { id: 'dsh', name: 'DSH (DeepSeek Harness)', detail: '默认：跟随 DSH 设置模型 · 档位可配',
+    imageInput: true,
     cost: { inputCost: '$0.3', outputCost: '$1.2', cacheCost: '$0.006' } },
   { id: 'dsh-deepseek-flash', name: 'DeepSeek-V4.1-Flash (DSH)',
-    detail: 'DSH 模型 id：deepseek-flash · 原生多模态（桥接目前只转发文本）· 档位 off/low/high/max',
+    detail: 'DSH 模型 id：deepseek-flash · 原生多模态（桥接转发当前轮图片）· 档位 off/low/high/max',
+    imageInput: true,
     cost: { inputCost: '$0.3', outputCost: '$1.2', cacheCost: '$0.006' } },
   { id: 'dsh-deepseek-v4-pro', name: 'DeepSeek-V4-Pro (DSH)',
     detail: 'DSH 模型 id：deepseek-v4-pro（V4-Pro-0813）· 档位 off/low/high/max',
+    imageInput: false,
     cost: { inputCost: '$1.32', outputCost: '$3.96', cacheCost: '$0.044' } }
 ];
 
@@ -4573,9 +4643,9 @@ function registerDshModelProvider(context) {
           isUserSelectable: true,
           // toolCalling 声明为 true：Agent 模式的模型选择器只列出支持工具的模型。
           // DSH 用自己的工具执行，VS Code 传入的工具（options.tools）一律忽略、不返回工具调用，无冲突。
-          // DSH 的 DeepSeek 模型支持视觉输入：当前轮图片会作为 image part 转发给 DSH。
+          // 当前轮图片会作为 image part 转发给 DSH；每个模型按自己的输入模态声明。
           // 若某个旧版 DSH 不接受图片，请求会自动回退为纯文本并在回答中说明，不阻断对话。
-          capabilities: { toolCalling: true, imageInput: true },
+          capabilities: { toolCalling: true, imageInput: m.imageInput !== false },
           // 成本信息（对齐 vizards toModelCostInfo 字段，用合法货币串以免核心解析异常）
           priceCategory: 'low',
           ...m.cost,
@@ -5010,6 +5080,10 @@ module.exports.__internals = {
   buildLmPromptContent,
   isMissingDshSessionError,
   isDshImageRejectedError,
+  buildDshTaskText,
+  lmMessageText,
+  isDshProducedAnswer,
+  DSH_ANSWER_MARKER,
   sanitizeCommand,
   getHost,
   getPort,

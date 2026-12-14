@@ -235,7 +235,12 @@ function assertCatalogRequests(requests, methods) {
   ok(info.every((m) => m.family === 'dsh' && m.isUserSelectable === true && m.isBYOK === true), '门控字段齐全（模型可被选择）');
   ok(info.every((m) => m.maxInputTokens === 1000000 && m.maxOutputTokens === 393216), '上下文/输出上限对齐 DSH 模型配置（1M / 384K）');
   ok(info.every((m) => m.capabilities && m.capabilities.toolCalling === true), 'toolCalling=true（Agent 模式才会列出）');
-  ok(info.every((m) => m.capabilities.imageInput === true), 'imageInput=true（当前轮图片会转发给 DSH，旧版拒绝时自动回退纯文本）');
+  {
+    const byId = Object.fromEntries(info.map((m) => [m.id, m]));
+    ok(byId.dsh.capabilities.imageInput === true, '默认 DSH 条目 imageInput=true（跟随多模态默认模型）');
+    ok(byId['dsh-deepseek-flash'].capabilities.imageInput === true, 'Flash 多模态条目 imageInput=true');
+    ok(byId['dsh-deepseek-v4-pro'].capabilities.imageInput === false, '纯文本 V4-Pro 条目 imageInput=false，避免虚报视觉能力');
+  }
   ok(info.every((m) => {
     const s = m.configurationSchema && m.configurationSchema.properties && m.configurationSchema.properties.reasoningEffort;
     return s && Array.isArray(s.enum) && s.enum.join(',') === 'none,low,high,max' && s.group === 'navigation';
