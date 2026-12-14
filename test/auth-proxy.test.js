@@ -10,6 +10,7 @@
  *  5) SSE 流式转发不被缓冲（分块到达）
  *  6) WebSocket 升级透传（注入 Cookie，双向数据）
  *  7) localhost 来源（标签页隔离）按 authority 独立换发 Cookie
+ *  8) 外部实例在同端口重启后，刷新面板要求重新认证，粘贴新链接可恢复
  */
 const http = require('http');
 const crypto = require('crypto');
@@ -38,7 +39,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 const ext = require(path.join(__dirname, '..', 'extension.js'));
-const { ensureAuthProxy, learnDshToken, extractTokenParam } = ext.__internals;
+const { ensureAuthProxy, learnDshToken, extractTokenParam, resolvePanelTarget } = ext.__internals;
 
 // ---------------- 模拟新版 dsh web 认证 ----------------
 function b64url(buf) { return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
@@ -254,11 +255,22 @@ async function main() {
   });
   ok(viaLocalhost.status === 200 && /FAKE-DSH-INDEX/.test(viaLocalhost.body), 'Host=localhost 来源自动换发并通过');
 
-  console.log('[8] 启动令牌轮换与不同目标隔离（#30）');
+  console.log('[8] 外部 dsh 同端口重启：刷新面板要求认证，粘贴新链接后恢复');
   dsh2.token = b64url(crypto.randomBytes(32));
   dsh2.minted.clear();
+  ok(proxy.hasCookieForBase(), '面板刷新前仍缓存旧实例的 Cookie');
+  assert.deepStrictEqual(await resolvePanelTarget(false), { unauthorized: true }, '持续收到 401，刷新时应进入认证引导');
+  ok(!proxy.hasCookieForBase(), '已淘汰上游拒绝的 Cookie');
   const rejected = await request(pport, 'GET', '/');
   ok(rejected.status === 401 && rejected.body.includes('HTTP 401'), '旧令牌失败后明确返回 401，而不是悬挂');
+  ok(learnDshToken(FAKE_DSH_URL + '/?token=' + dsh2.token), '粘贴当前实例的认证链接');
+  const recovered = await resolvePanelTarget(false);
+  ok(recovered.displayUrl && new URL(recovered.displayUrl).origin === proxy.baseUrl(), '面板恢复受管代理导航');
+  ok((await request(pport, 'GET', '/')).status === 200, '粘贴后代理可访问同端口新实例');
+
+  console.log('[9] 启动令牌轮换与不同目标隔离（#30）');
+  dsh2.token = b64url(crypto.randomBytes(32));
+  dsh2.minted.clear();
   configuredUrl = FAKE_DSH_URL + '/?token=' + dsh2.token;
   ok(await ensureAuthProxy() === proxy, '仅更换认证链接令牌不重建代理');
   ok((await request(pport, 'GET', '/')).status === 200, '刷新可用新令牌认证同一服务');

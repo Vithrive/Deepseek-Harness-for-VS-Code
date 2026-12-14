@@ -1,6 +1,6 @@
 'use strict';
 /**
- * 真实 dsh web 端到端验证（本机另起独立实例，不影响正在运行的 dsh）。
+ * 真实 dsh web 端到端验证（独立临时 DSH_HOME 和工作区，不接管运行中的实例）。
  * 运行：node test/e2e-real-dsh.test.js
  * 流程：
  *  1) spawn `dsh web --host 127.0.0.1 --port <p> --no-open`（与扩展同款参数）；
@@ -12,9 +12,10 @@
  */
 const http = require('http');
 const os = require('os');
+const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const net = require('net');
 const assert = require('assert');
 const Module = require('module');
@@ -48,10 +49,18 @@ function getJson(port, reqPath, method, body, extraHeaders = {}) {
   });
 }
 
-async function main() {
+function stopFixture(child) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true, timeout: 10000 });
+  } else {
+    child.kill('SIGTERM');
+  }
+}
+
+async function main(testWorkspace) {
   if (!(await portFree(PORT))) {
-    console.error('端口 ' + PORT + ' 被占用，请释放后重试。');
-    process.exit(2);
+    throw new Error('测试端口 ' + PORT + ' 已被占用，未启动测试实例。');
   }
 
   // ---- vscode stub（配置指向测试实例）----
@@ -67,7 +76,7 @@ async function main() {
           return d;
         }
       }),
-      workspaceFolders: []
+      workspaceFolders: [{ uri: { scheme: 'file', fsPath: testWorkspace } }]
     },
     env: { remoteName: undefined },
     window: { showWarningMessage: async () => undefined, showInformationMessage: async () => undefined },
@@ -85,7 +94,7 @@ async function main() {
   // ---- 启动真实 dsh web（与扩展同款 spawn 方式）----
   console.log('[1] 启动 dsh web --port ' + PORT + ' --no-open …');
   const child = spawn('dsh', ['web', '--host', '127.0.0.1', '--port', String(PORT), '--no-open'], {
-    cwd: os.homedir(),
+    cwd: testWorkspace,
     shell: process.platform === 'win32',
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe']
@@ -121,7 +130,6 @@ async function main() {
   });
 
   let failed = null;
-  let killedOwnChild = false; // [5] 阶段会杀掉自拉起实例，改由扩展函数拉起新实例
   try {
     const line = await authReady;
     console.log('[2] 已捕获认证链接（令牌不输出）');
@@ -131,7 +139,7 @@ async function main() {
     console.log('    status=' + direct.status);
     assert.strictEqual(direct.status, 401, '裸地址应 401');
     const directApi = await getJson(PORT, '/api/workspace.create', 'POST', JSON.stringify({
-      type: 'client-request', rpcId: 'e2e-direct', method: 'workspace.create', payload: { path: os.homedir() }
+      type: 'client-request', rpcId: 'e2e-direct', method: 'workspace.create', payload: { path: testWorkspace }
     }));
     console.log('    /api/workspace.create status=' + directApi.status);
     assert.strictEqual(directApi.status, 401, '裸 API 应 401');
@@ -187,7 +195,7 @@ async function main() {
       type: 'client-request',
       rpcId: 'e2e-' + crypto.randomBytes(3).toString('hex'),
       method: 'workspace/create',
-      payload: { args: { request: { path: os.homedir() } } }
+      payload: { args: { request: { path: testWorkspace } } }
     });
     const api = await getJson(pport, '/api/workspace/create', 'POST', envelope);
     console.log('    POST 代理 /api/workspace/create → ' + api.status);
@@ -205,7 +213,7 @@ async function main() {
       type: 'client-request',
       rpcId: 'e2e-sc-' + crypto.randomBytes(3).toString('hex'),
       method: 'session/create',
-      payload: { args: { request: { cwd: os.homedir() } } }
+      payload: { args: { request: { cwd: testWorkspace } } }
     });
     const sc = await getJson(pport, '/api/session/create', 'POST', createEnv);
     console.log('    POST 代理 /api/session/create → ' + sc.status);
@@ -242,14 +250,8 @@ async function main() {
 
     console.log('[5] 真实重启场景（与扩展「重启 dsh web」同路径）');
     const tokenBeforeRestart = proxy.token();
-    // 杀掉 E2E 自己拉起的实例，释放端口（Windows taskkill / POSIX SIGKILL）
-    if (process.platform === 'win32' && child.pid) {
-      spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true });
-      killedOwnChild = true;
-    } else if (child.pid && !killedOwnChild) {
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
-      killedOwnChild = true;
-    }
+    // 只结束测试自己拉起的实例；端口占用不等于进程归属。
+    stopFixture(child);
     for (let i = 0; i < 20; i++) { await sleep(500); if (await portFree(PORT)) break; }
     assert.ok(await portFree(PORT), '端口应已释放');
     // 走生产函数重启（内部等待「认证链接打印」这一完全启动信号）
@@ -272,17 +274,9 @@ async function main() {
     // [6] Copilot 桥接模型条目 ↔ DSH 在册模型：DSH 的 session.selectModel 用
     // llm.listModels 校验模型 id，未登记的 id 会报 session/model-unavailable 并被扩展
     // 静默回落成 DSH 默认模型（用户看不到报错）——所以用真实实例兜住这类改名漂移。
-    const mc = await getJson(pport, '/api/session/modelCatalog', 'POST', JSON.stringify({
-      type: 'client-request',
-      rpcId: 'e2e-mc-' + crypto.randomBytes(3).toString('hex'),
-      method: 'session/modelCatalog',
-      payload: { args: {} }
-    }));
-    assert.strictEqual(mc.status, 200, '经代理 session/modelCatalog 应 200');
-    const mcParsed = JSON.parse(mc.body);
-    assert.ok(mcParsed.result && mcParsed.result.ok === true && mcParsed.result.value && Array.isArray(mcParsed.result.value.groups),
-      'modelCatalog 应返回 groups：' + mc.body.slice(0, 200));
-    const official = mcParsed.result.value.groups.find((g) => g.id === 'deepseek-official');
+    const catalog = await ext.__internals.fetchDshModelCatalog('http://127.0.0.1:' + pport);
+    assert.ok(Array.isArray(catalog.groups), '生产模型目录请求应通过真实 DSH 返回 groups');
+    const official = catalog.groups.find((g) => g.id === 'deepseek-official');
     if (official) {
       const ids = official.models.map((m) => m.id);
       console.log('[6] deepseek-official 在册模型：' + ids.join(', '));
@@ -301,38 +295,10 @@ async function main() {
   } catch (e) {
     failed = e;
   } finally {
-    // 清理测试实例进程树（先清理再退出，确保 finally 一定执行）。
-    // [5] 之后端口由扩展函数拉起的新实例持有：按端口找 PID 兜底清理。
-    let killed = false;
-    if (process.platform === 'win32' && child.pid && !killedOwnChild) {
-      spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true });
-      killed = true;
-    } else if (child.pid && !killedOwnChild) {
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
-      killed = true;
-    }
-    if (!killed) {
-      // 按端口清理 [5] 阶段扩展函数拉起的实例（跨平台：Windows netstat+taskkill；
-      // POSIX 用 fuser/lsof，不依赖 netstat（Linux 常无该命令））。
-      const execSync = require('child_process').execSync;
-      if (process.platform !== 'win32') {
-        try { execSync('fuser -k ' + PORT + '/tcp 2>/dev/null || true'); } catch { /* noop */ }
-        try { execSync('lsof -ti:' + PORT + ' 2>/dev/null | xargs -r kill -9 2>/dev/null || true'); } catch { /* noop */ }
-      } else {
-        const net = execSync('netstat -ano -p tcp', { encoding: 'utf8' });
-        const pids = new Set();
-        for (const line of net.split(/\r?\n/)) {
-          const parts = line.trim().split(/\s+/);
-          if (parts.length >= 5 && parts[0] === 'TCP' && parts[1] === '127.0.0.1:' + PORT && parts[3] === 'LISTENING' && parts[4]) {
-            pids.add(parts[4]);
-          }
-        }
-        for (const pid of pids) {
-          try { spawn('taskkill', ['/pid', pid, '/t', '/f'], { stdio: 'ignore', windowsHide: true }); } catch { /* noop */ }
-        }
-      }
-    }
-    await sleep(800);
+    stopFixture(child);
+    ext.deactivate(); // 此处只杀扩展自己在 [5] 拉起的进程，并关闭代理。
+    for (let i = 0; i < 20 && !(await portFree(PORT)); i++) await sleep(250);
+    assert.ok(await portFree(PORT), '测试实例退出后端口应释放');
   }
   if (failed) throw failed;
 }
@@ -345,15 +311,20 @@ guard.unref();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-main().then(async () => {
-  // 关闭代理（不信任优雅退出，超时兜底）
-  try {
-    const { ensureAuthProxy } = ext.__internals;
-    // authProxy 为模块内部单例，进程退出即可释放；此处仅为语义完整。
-    void ensureAuthProxy;
-  } catch { /* noop */ }
-  process.exit(0);
-}, (e) => {
+const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vscode-e2e-'));
+process.env.DSH_HOME = path.join(fixtureRoot, 'home');
+// 不继承可能指向真实付费帐号的密钥；测试只读模型目录，不发起推理。
+delete process.env.DEEPSEEK_API_KEY;
+delete process.env.DEEPSEEK_API_BASE;
+const testWorkspace = path.join(fixtureRoot, 'workspace');
+fs.mkdirSync(testWorkspace);
+
+main(testWorkspace).catch((e) => {
   console.error('验证失败：', e && e.message ? e.message : e);
-  process.exit(1);
+  process.exitCode = 1;
+}).finally(() => {
+  clearTimeout(guard);
+  fs.rmSync(fixtureRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
+  // 测试结束后不等待 HTTP keep-alive。
+  process.exit(process.exitCode || 0);
 });

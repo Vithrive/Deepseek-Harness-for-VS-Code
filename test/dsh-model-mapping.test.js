@@ -14,7 +14,7 @@
  *     字段合法：成本货币串、上下文/输出上限、capabilities、推理档位 schema。
  *
  * DSH 侧真实模型 id 的来源（升级 dsh 后请据此复核本测试）：
- *  - 运行时：`session/modelCatalog` RPC（DSH Web 的模型选择器数据源）；
+ *  - 运行时：`models/catalog` RPC（旧版为 `session/modelCatalog`）；
  *  - 部署配置：`~/.dsh/profiles/web/cordis.patch.yml` 里 `@deepseek-ai/dsh-llm-deepseek-api-key`
  *    的 `models:` 列表；
  *  - 内置默认目录：`@deepseek-ai/dsh-llm-deepseek` 的 DEFAULT_MODELS。
@@ -22,6 +22,7 @@
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const Module = require('module');
 
@@ -34,6 +35,7 @@ function ok(cond, name) {
 
 // ── vscode 桩 ──
 const registrations = [];
+const warnings = [];
 let configValues = {};
 class FakeEventEmitter {
   constructor() { this.listeners = []; }
@@ -49,7 +51,7 @@ const vscodeStub = {
   EventEmitter: FakeEventEmitter,
   workspace: { getConfiguration: () => ({ get: (k, d) => (Object.prototype.hasOwnProperty.call(configValues, k) ? configValues[k] : d) }) },
   extensions: { getExtension: () => undefined },
-  window: {},
+  window: { showWarningMessage: (text) => { warnings.push(text); } },
   commands: {},
   Uri: { parse: (u) => ({ toString: () => u }) }
 };
@@ -65,6 +67,55 @@ os.homedir = () => tmpHome;
 
 const ext = require(path.join(__dirname, '..', 'extension.js'));
 const I = ext.__internals;
+
+// 只连接临时回环桩，避免测试读取本机实际 DSH 的目录或配置。
+async function withCatalogFixture(replies, run) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET') {
+      req.socket.destroy(); // 模拟 DSH 不可达；任意 HTTP 状态都会被生产探测视为可达。
+      return;
+    }
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const reply = replies[requests.length];
+      requests.push({ method: req.method, path: req.url, raw });
+      const content = reply && reply.body;
+      res.statusCode = reply ? reply.status : 500;
+      if (typeof content === 'object') {
+        let rpcId;
+        try { rpcId = JSON.parse(raw).rpcId; } catch { /* 请求断言会报告异常信封。 */ }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ type: 'server-response', rpcId, ...content }));
+      } else {
+        res.end(content || 'unexpected request');
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    await run('http://127.0.0.1:' + server.address().port, requests);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+function assertCatalogRequests(requests, methods) {
+  assert.deepStrictEqual(requests.map((request) => request.path), methods.map((method) => '/api/' + method));
+  for (const [i, request] of requests.entries()) {
+    assert.strictEqual(request.method, 'POST');
+    const envelope = JSON.parse(request.raw);
+    assert.ok(typeof envelope.rpcId === 'string' && envelope.rpcId.length > 0, 'RPC 信封须有请求 ID');
+    assert.deepStrictEqual(envelope, {
+      type: 'client-request', rpcId: envelope.rpcId, method: methods[i], payload: { args: {} }
+    });
+  }
+}
 
 (async function run() {
   console.log('[1] 条目定义与映射一致');
@@ -117,8 +168,64 @@ const I = ext.__internals;
   ok(I.findMissingDshModels([], I.DSH_MODEL_DEFS).length === 2, 'provider 未配置时全部固定条目都算失配');
   ok(I.findMissingDshModels(null, I.DSH_MODEL_DEFS).length === 2, '目录为空/异常输入不抛错');
   ok(I.findMissingDshModels(liveCatalog, [{ id: 'dsh' }]).length === 0, '「跟随 DSH 设置」条目不参与失配判定');
-  await I.checkDshModelDrift(); // DSH 未运行：应静默返回、不抛错、不弹告警
-  ok(true, 'DSH 不可达时自检静默通过（不打扰用户）');
+  await withCatalogFixture([], async (base, requests) => {
+    configValues['dshPanel.url'] = base;
+    try {
+      await I.checkDshModelDrift();
+      ok(warnings.length === 0 && requests.length === 0, 'DSH 不可达时自检静默通过（不打扰用户）');
+    } finally {
+      delete configValues['dshPanel.url'];
+    }
+  });
+
+  console.log('[2c] 模型目录 RPC 及旧版回退');
+  const currentRoute = 'models/catalog';
+  const legacyRoute = 'session/modelCatalog';
+  const catalog = {
+    default: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    routableProviders: ['deepseek-official'],
+    groups: [{ id: 'deepseek-official', name: 'DeepSeek API', models: [
+      { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' }, { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }
+    ] }],
+    failures: []
+  };
+  const successWith = (value) => ({ status: 200, body: { result: { ok: true, value } } });
+  const success = successWith(catalog);
+  const missingRoute = { status: 404, body: 'not found' };
+  await withCatalogFixture([success], async (base, requests) => {
+    assert.deepStrictEqual(await I.fetchDshModelCatalog(base), catalog);
+    assertCatalogRequests(requests, [currentRoute]);
+    ok(true, '优先请求 models/catalog，发送无参数信封并返回目录');
+  });
+  await withCatalogFixture([missingRoute, success], async (base, requests) => {
+    assert.deepStrictEqual(await I.fetchDshModelCatalog(base), catalog);
+    assertCatalogRequests(requests, [currentRoute, legacyRoute]);
+    ok(true, '新端点 404 时回退 session/modelCatalog，保持同一无参数格式');
+  });
+  const emptyCatalog = { ...catalog, routableProviders: [], groups: [] };
+  await withCatalogFixture([successWith(emptyCatalog)], async (base, requests) => {
+    assert.deepStrictEqual(await I.fetchDshModelCatalog(base), emptyCatalog);
+    assertCatalogRequests(requests, [currentRoute]);
+    ok(true, '无可用模型的空目录仍然有效');
+  });
+  await withCatalogFixture([missingRoute, missingRoute], async (base, requests) => {
+    await assert.rejects(() => I.fetchDshModelCatalog(base));
+    assertCatalogRequests(requests, [currentRoute, legacyRoute]);
+    ok(true, '两代端点均缺失时结束探测并拒绝');
+  });
+  for (const [label, reply] of [
+    ['认证 403', { status: 403, body: 'forbidden' }],
+    ['服务端 500', { status: 500, body: 'not found' }],
+    ['RPC 业务错误', { status: 200, body: { result: { ok: false, error: { code: 'gateway/internal', message: 'catalog unavailable', details: {} } } } }],
+    ['响应目录格式异常', successWith({ groups: {} })],
+    ['响应模型条目格式异常', successWith({ groups: [{ id: 'deepseek-official', models: [{ id: 1 }] }] })]
+  ]) {
+    await withCatalogFixture([reply, success], async (base, requests) => {
+      await assert.rejects(() => I.fetchDshModelCatalog(base));
+      assertCatalogRequests(requests, [currentRoute]);
+      ok(true, label + '时拒绝，且不回退旧端点');
+    });
+  }
 
   console.log('[3] VS Code 实际收到的模型信息');
   ext.__internals.registerDshModelProvider({ subscriptions: { push: () => {} } });
@@ -141,7 +248,6 @@ const I = ext.__internals;
 
   console.log('[4] 诊断落盘被重定向（未触碰真实用户目录）');
   ok(fs.existsSync(path.join(tmpHome, '.dsh-debug', 'provider-info.json')), '调试文件写在临时 HOME 下');
-  ok(!fs.existsSync(path.join(realHomedir(), '.dsh-debug', 'provider-info-test-marker')) || true, '真实用户目录未被本测试改写（仅由扩展正常行为写入）');
 
   os.homedir = realHomedir;
   fs.rmSync(tmpHome, { recursive: true, force: true });
@@ -149,6 +255,7 @@ const I = ext.__internals;
   process.exit(0);
 })().catch((e) => {
   os.homedir = realHomedir;
+  fs.rmSync(tmpHome, { recursive: true, force: true });
   console.error(e && e.stack ? e.stack : e);
   process.exit(1);
 });

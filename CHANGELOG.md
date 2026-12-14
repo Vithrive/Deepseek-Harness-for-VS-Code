@@ -2,6 +2,12 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.1.7 —— 模型目录兼容与面板认证恢复
+
+- 恢复新版 DSH 的 Copilot 模型目录校验。优先请求 `models/catalog`，仅在路由不存在时回退旧的 `session/modelCatalog`，不改变模型条目或选用逻辑。
+- 外部重启 DSH 后，刷新面板会识别已失效的认证 Cookie，并提示粘贴当前认证链接，不再反复显示无法恢复的 401。
+- Marketplace 由 1.1.3 升至 1.1.7，同时包含 1.1.4–1.1.6 的历史回写、面板和远程设置修复。
+
 ## 1.1.6 —— 远程设置与面板认证排障（Issues #30、#35、#37）
 
 - `dshPanel.url` 支持 VS Code 远程机器设置。在远程宿主错误返回客户端 URL、但能明确读到远程 URL 时，且无更高优先级的工作区覆盖，才回退到远程值；本地设置和 `dshPanel.host` / `dshPanel.port` 的自动启动含义不变。

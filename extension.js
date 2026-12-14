@@ -1115,6 +1115,8 @@ function createAuthProxy(targetUrl, options) {
               headers: buildForwardHeaders(req, authority, cookieValue, embed.allowed)
             }, (ures) => {
               if (ures.statusCode === 401) {
+                // 只淘汰刚被拒绝的 Cookie，不覆盖并发请求刚换发的新 Cookie。
+                if (cookieValue && cookies.get(authority) === cookieValue) cookies.delete(authority);
                 ures.resume();
                 finish(401);
                 return;
@@ -1376,10 +1378,15 @@ async function resolvePanelTarget(isTab) {
       // 端到端就绪确认：代理链路（注入 Cookie → 上游 → 回包）拿到 200 才交给
       // iframe，避免 dsh 半就绪（端口已监听但插件/连接未加载完）导致首次加载失败。
       const deadline = Date.now() + 6000;
+      let status = 0;
       while (Date.now() < deadline) {
-        if ((await proxy.probeSelf(2500)) === 200) break;
+        status = await proxy.probeSelf(2500);
+        if (status === 200) break;
         await sleep(400);
       }
+      // 同地址的外部实例重启后，缓存 Cookie 可能已经失效。等待启动宽限后若仍为
+      // 401，进入粘贴认证链接流程，而不是把同样无法认证的 iframe 交给面板。
+      if (status === 401) return { unauthorized: true };
     }
   }
   if (!displayUrl) {
@@ -3009,7 +3016,9 @@ async function dshRpc(base, method, payload, timeoutMs) {
   }
   const err = result && result.error;
   const msg = (err && (err.message || err.code)) || ('DSH RPC 失败: ' + method);
-  throw new Error(msg);
+  const error = new Error(msg);
+  error.routeMissing = resp?.__httpStatus === 404;
+  throw error;
 }
 
 /**
@@ -4242,7 +4251,7 @@ function resolveDshModelSelection(modelId) {
 }
 
 /**
- * 纯函数：把「条目 → DSH 模型」的映射与 DSH 模型目录（`session/modelCatalog` 的 groups）
+ * 纯函数：把「条目 → DSH 模型」的映射与 DSH 模型目录的 groups
  * 比对，返回未在册的映射。抽出来便于单测（不依赖真实 DSH）。
  * @param {Array<{id: string, models: Array<{id: string}>}>} groups
  * @param {Array<{id: string}>} defs
@@ -4261,12 +4270,31 @@ function findMissingDshModels(groups, defs) {
   return missing;
 }
 
+/** 新版 DSH 由 models 提供目录；只在找不到新路由时回退，不掩盖认证/服务错误。 */
+async function fetchDshModelCatalog(base) {
+  const payload = { args: {} };
+  let catalog;
+  try {
+    catalog = await dshRpc(base, 'models/catalog', payload, 15000);
+  } catch (error) {
+    if (!error?.routeMissing) throw error;
+    catalog = await dshRpc(base, 'session/modelCatalog', payload, 15000);
+  }
+  if (!Array.isArray(catalog?.groups) || catalog.groups.some((group) => (
+    !group || typeof group.id !== 'string' || !Array.isArray(group.models) ||
+    group.models.some((model) => !model || typeof model.id !== 'string')
+  ))) {
+    throw new Error('DSH 模型目录格式无效');
+  }
+  return catalog;
+}
+
 /**
  * 校验「VS Code 条目 → DSH 模型 id」的映射在 DSH 里真实存在（每次扩展会话最多一次）。
  *
  * 为什么需要：DSH 的 `session.selectModel` 校验失败时扩展会**静默**回落 DSH 默认模型，
  * 用户只在选择器里看到选项、却不知道实际跑的是别的模型（模型改名后就是这样翻车的）。
- * 这里在 DSH 可达时读一次 `session/modelCatalog`（DSH Web 模型选择器的同一数据源），
+ * 这里在 DSH 可达时读一次模型目录（DSH Web 模型选择器的同一数据源），
  * 发现失配就明确告警，避免再次静默。
  * @returns {Promise<void>}
  */
@@ -4275,9 +4303,9 @@ async function checkDshModelDrift() {
   try {
     if (!(await checkUrl(getUrl()))) return; // DSH 没在跑：本次不置位，下次提问再查
     const base = await apiBase();
-    const catalog = await dshRpc(base, 'session/modelCatalog', { args: {} }, 15000);
+    const catalog = await fetchDshModelCatalog(base);
     dshModelDriftChecked = true; // 拿到确定结论后才置位
-    const groups = (catalog && catalog.groups) || [];
+    const groups = catalog.groups;
     const missing = findMissingDshModels(groups, DSH_MODEL_DEFS);
     if (missing.length === 0) return;
     const registered = groups
@@ -4290,7 +4318,7 @@ async function checkDshModelDrift() {
     console.warn('[DeepSeek Harness] ' + text);
     vscode.window.showWarningMessage(text);
   } catch (e) {
-    // 老版本 dsh 没有 session/modelCatalog、或认证不可用：不再重试（映射本身仍按当前约定工作）。
+    // 更老的 dsh 没有模型目录、或认证不可用：不打断对话（映射仍按现有约定工作）。
     dshModelDriftChecked = true;
   }
 }
@@ -4803,6 +4831,7 @@ module.exports.__internals = {
   isInsideFolder,
   jsonForScript,
   DSH_MODEL_DEFS,
+  fetchDshModelCatalog,
   resolveDshModelSelection,
   findMissingDshModels,
   checkDshModelDrift,
