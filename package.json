@@ -1,8 +1,8 @@
 {
   "name": "deepseek-harness-vscode",
   "displayName": "DeepSeek Harness for VSCode",
-  "description": "在 VS Code 侧栏或标签页打开 DeepSeek Harness，也可通过 Copilot Chat 使用 DSH 模型。1.1.4–1.1.7 改进 Copilot 回写、DSH 0.3 面板、远程设置与认证恢复。",
-  "version": "1.1.7",
+  "description": "在 VS Code 侧栏或标签页打开 DeepSeek Harness，也可通过 Copilot Chat 使用 DSH 模型。1.1.4–1.1.8 改进 Copilot 回写、图片转发与失效会话恢复、DSH 0.3 面板、远程设置与认证恢复。",
+  "version": "1.1.8",
   "publisher": "vithrive",
   "license": "MIT",
   "icon": "media/icon.png",

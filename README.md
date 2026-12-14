@@ -258,7 +258,7 @@ DeepSeek 于 2026-09-10 发布 **DeepSeek-V4.1-Flash**（原生多模态），�
 | VS Code 模型条目 | DSH 侧模型 id | 说明 |
 | --- | --- | --- |
 | `DSH (DeepSeek Harness)` | 跟随 DSH 设置 | 当前 DSH 默认即 `deepseek-flash`（V4.1-Flash） |
-| `DeepSeek-V4.1-Flash (DSH)` | `deepseek-flash` | 1M 上下文、原生多模态（桥接目前只转发文本） |
+| `DeepSeek-V4.1-Flash (DSH)` | `deepseek-flash` | 1M 上下文、原生多模态（桥接转发当前轮图片） |
 | `DeepSeek-V4-Pro (DSH)` | `deepseek-v4-pro` | DeepSeek-V4-Pro-0813 |
 
 > DSH 的 `session.selectModel` 会校验模型是否登记在 `llm-deepseek` 配置里，未登记的 id 会报 `session/model-unavailable` 并被扩展**静默**回落成 DSH 默认模型——所以映射用的是「DSH 侧真实模型 id」而非 DeepSeek API 的兼容旧名。v0.8.48 起每次会话首次提问还会做一次漂移自检（读 DSH 的 `session/modelCatalog`），映射失配时直接弹告警而不是继续静默。
@@ -330,6 +330,8 @@ DSH：用自己的一套 harness（记忆 / 技能 / AGENTS.md / 工具 / agent 
   - 兼容 Windows / macOS / Linux，以及 vscode-server（Remote-SSH / WSL / Dev Containers）等不同用户数据目录，并优先匹配当前工作区；
   - 兜底：请求落盘竞态等极少数情况退回首问哈希，并配合转录校验防串线。
 - **增量同步（省 token）**：DSH 会话自己会回放已答内容，因此扩展只发送「最后一条 DSH 答案之后的新增内容」——连续对话时只发新提问；切走再切回时，外来问答以 `【Copilot 其他模型回答】` 标签补发。
+- **图片与视觉输入**：当前用户消息里的图片（PNG/JPEG/WebP/GIF）会作为 DSH prompt 的 image part 转发，历史轮图片由 DSH 会话自行保存；旧版 DSH 不接受图片时自动回退纯文本并在回答里提示。仅发图片的提问会以 `[图片]` 占位保持会话映射。
+- **失效会话恢复**：如果映射的 DSH 会话已被删除或不可用，桥接会新建一个 DSH 会话并把当前上下文回放到新会话，同时更新映射，不会让当前对话永久卡死。
 - **双投递去重**：VS Code 会把同一次提问投递两次（裸提问 + 带上下文），扩展识别为同一问题后只执行一次，另一路直接回放同一份答案。
 - **并发支持**：多个聊天同时使用 DSH 模型时，各聊天独立定位、独立会话、并行返回；扩展对启动探测、文件解析做了记忆化与缓存，避免并发互相拖慢。
 

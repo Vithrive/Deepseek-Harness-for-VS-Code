@@ -3681,6 +3681,106 @@ function lmRawText(m) {
   return text;
 }
 
+// DSH 会话 prompt 接受的图片媒体类型（见 dsh-attachment 的 ImageMediaType）。
+const DSH_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const DSH_IMAGE_MAX_BASE64_BYTES = 24 * 1024 * 1024;
+
+function isLmImagePart(p) {
+  if (!p || typeof p !== 'object') return false;
+  const src = (p.value && typeof p.value === 'object') ? p.value : p;
+  return typeof src.mimeType === 'string' && src.data != null;
+}
+
+function lmImageDataToBase64(data) {
+  try {
+    if (typeof data === 'string') return data; // 透传已经是 base64 的实现
+    if (Buffer.isBuffer(data)) return data.toString('base64');
+    if (data instanceof Uint8Array) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64');
+    if (data instanceof ArrayBuffer) return Buffer.from(data).toString('base64');
+    if (Array.isArray(data)) return Buffer.from(data).toString('base64');
+  } catch (_) { /* 非法二进制数据按无图片处理 */ }
+  return '';
+}
+
+/**
+ * 从单条 Copilot 模型消息中提取可转发给 DSH 的图片。
+ * VS Code 模型协议的图片是 LanguageModelDataPart（mimeType + Uint8Array data）；
+ * 这里同时兼容普通对象形态，便于测试和不同 VS Code 版本。
+ * @param {any} m
+ * @returns {{mediaType:string, base64:string, name?:string}[]}
+ */
+function lmImagesFromMessage(m) {
+  if (!m || !Array.isArray(m.content)) return [];
+  const out = [];
+  for (const p of m.content) {
+    if (!isLmImagePart(p)) continue;
+    const src = (p.value && typeof p.value === 'object') ? p.value : p;
+    let mediaType = String(src.mimeType || '').toLowerCase();
+    if (mediaType === 'image/jpg') mediaType = 'image/jpeg';
+    if (!DSH_IMAGE_MEDIA_TYPES.has(mediaType)) continue;
+    const base64 = lmImageDataToBase64(src.data);
+    if (!base64 || base64.length > DSH_IMAGE_MAX_BASE64_BYTES) continue;
+    const name = typeof src.name === 'string' && src.name
+      ? src.name
+      : (typeof src.fileName === 'string' && src.fileName ? src.fileName : undefined);
+    out.push(name ? { mediaType, base64, name } : { mediaType, base64 });
+  }
+  return out;
+}
+
+/**
+ * 收集「当前这一轮」用户消息里的图片（从末尾回溯到上一条 assistant 为止）。
+ * 之前轮次的图片已经在 DSH 会话中，无需重复提交；这也给去重签名提供图片内容哈希。
+ * @param {any[]} messages
+ * @returns {{mediaType:string, base64:string, name?:string}[]}
+ */
+function collectCurrentLmImages(messages) {
+  const out = [];
+  for (let i = (messages || []).length - 1; i >= 0; i--) {
+    const m = messages[i];
+    const role = m && m.role;
+    const isAssistant = role === 'assistant' || role === 2 || role === 'Assistant';
+    if (isAssistant) break;
+    const isUser = role === 'user' || role === 1 || role === 'User';
+    if (!isUser) continue;
+    out.unshift(...lmImagesFromMessage(m));
+  }
+  return out;
+}
+
+function lmImagesSignature(images) {
+  if (!images || images.length === 0) return '';
+  const h = crypto.createHash('sha1');
+  for (const img of images) {
+    h.update(img.mediaType || '');
+    h.update(':');
+    h.update(img.base64 || '');
+    h.update('|');
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+function buildLmPromptContent(text, images) {
+  const content = [{ type: 'text', text: String(text) }];
+  for (const img of images || []) {
+    const part = { type: 'image', mediaType: img.mediaType, data: img.base64 };
+    if (img.name) part.name = img.name;
+    content.push(part);
+  }
+  return content;
+}
+
+function isDshImageRejectedError(e) {
+  const s = String((e && (e.message || e.code)) || e || '');
+  return /session\/attachment-invalid|UNSUPPORTED_IMAGE_TYPE|image (?:type|.*not accepted)|attachment-invalid|mediaType/i.test(s);
+}
+
+function isMissingDshSessionError(e) {
+  if (e && e.routeMissing) return false;
+  const s = String((e && (e.message || e.code)) || e || '');
+  return /session\/not-found|session\s+"[^"]+"\s+not found|session\s+not found|会话不存在|session\/archived|session\s+is archived/i.test(s);
+}
+
 /**
  * 判断一条消息是否为 DSH 自己产出的回答（带 ⏳ 产地标记的 assistant 消息）。
  * @param {any} m
@@ -3929,7 +4029,10 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
   if (effort && !DSH_EFFORTS.includes(effort)) effort = ''; // 无效档位 → 跟随 DSH 默认
   const displayModel = fixed ? fixed.model : (chatModel || 'DSH 默认模型');
   const selectionKey = provider && chatModel ? (provider + '/' + chatModel + (effort ? '/' + effort : '')) : '';
-  const currentPrompt = lastLmUserText(messages);
+  // 当前轮图片：DSH 模型支持视觉输入（图片会作为 DSH prompt 的 image part 转发）。
+  // 纯图片提问没有可见文本，用占位文本保持会话映射和去重语义。
+  const currentImages = collectCurrentLmImages(messages);
+  const currentPrompt = lastLmUserText(messages) || (currentImages.length ? '[图片]' : '');
   // 提前并行定位当前聊天 sessionId（聊天文件名）：落盘有几秒竞态，
   // 提前开始轮询可把等待藏在 DSH 就绪检查之后，不拖慢首答。
   const sessionIdPromise = currentPrompt ? locateModelChatSessionId(currentPrompt, messages) : Promise.resolve(null);
@@ -4086,7 +4189,7 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     // 不属于「同一提问的重复投递」，必须放行发送（否则新拖的文件永远发不出去）。
     // 只取最后一条用户消息——裸提问/带上下文两次投递的 history 序列化可能不同，
     // 全对话拼接会误伤去重（此前 v0.8.30 的教训）。
-    let currentAttachSig = '';
+    let currentAttachSig = currentImages.length ? ('|images:' + lmImagesSignature(currentImages)) : '';
     for (let i = (messages || []).length - 1; i >= 0; i--) {
       const mm = messages[i];
       const r2 = mm && mm.role;
@@ -4131,8 +4234,13 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       }
       // 模型/档位切换：与上次选择不一致时重新 selectModel（同一聊天保持同一 DSH 会话）
       if (selectionKey && entry.selection !== selectionKey) {
-        await selectModelForSession(base, sid, provider, chatModel, effort);
-        entry.selection = selectionKey;
+        try {
+          await selectModelForSession(base, sid, provider, chatModel, effort);
+          entry.selection = selectionKey;
+        } catch (e) {
+          // 会话已不存在时让后面的 session.prompt 走统一恢复流程，不在这里提前失败。
+          if (!isMissingDshSessionError(e)) throw e;
+        }
       }
       // 找不到上次提问（消息被编辑等）则用全量（重复但正确）
     } else {
@@ -4171,12 +4279,64 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       }
     } catch (_) { /* 读不到游标从 0 开始 */ }
 
-    await dshRpc(base, 'session.prompt', {
-      requestId: 'vscode-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex'),
-      sessionId: sid,
-      mode: 'queue',
-      content: [{ type: 'text', text: taskText }]
-    }, 30000);
+    let promptContent = buildLmPromptContent(taskText, currentImages);
+    const submitPrompt = async (content) => {
+      await dshRpc(base, 'session.prompt', {
+        requestId: 'vscode-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex'),
+        sessionId: sid,
+        mode: 'queue',
+        content
+      }, 30000);
+    };
+    try {
+      try {
+        await submitPrompt(promptContent);
+      } catch (imageErr) {
+        if (currentImages.length > 0 && isDshImageRejectedError(imageErr)) {
+          console.warn('[DeepSeek Harness] DSH 拒绝图片输入，回退为纯文本发送：', imageErr && imageErr.message);
+          progress.report(makeTextPart('⚠️ 当前 DSH 未能接收图片输入，已按纯文本发送。\n\n'));
+          promptContent = buildLmPromptContent(taskText + '\n\n[图片未能转发：' + (imageErr && imageErr.message ? imageErr.message : 'unsupported image') + ']', []);
+          await submitPrompt(promptContent);
+        } else {
+          throw imageErr;
+        }
+      }
+    } catch (promptErr) {
+      if (isMissingDshSessionError(promptErr) && !isNewSession) {
+        console.warn('[DeepSeek Harness] DSH 会话已不可用，自动新建并回放上下文：', promptErr && promptErr.message);
+        const createPayload = { cwd: workspacePath };
+        const preset = cfg().get('dshPanel.chatAgentPreset', '');
+        if (preset) createPayload.agentPreset = preset;
+        const created = await dshRpc(base, 'session.create', createPayload, 20000);
+        const newSid = created && created.sessionId;
+        if (!newSid) throw promptErr;
+        sid = newSid;
+        isNewSession = true;
+        lastSeq = 0;
+        started = false;
+        emitted = false;
+        entry.dshSessionId = newSid;
+        entry.selection = '';
+        entry.lastUserText = currentPrompt;
+        entry.lastAttachSig = currentAttachSig;
+        entry.pending = true;
+        entry.completed = false;
+        entry.lastUsedAt = Date.now();
+        if (selectionKey) {
+          try {
+            await selectModelForSession(base, newSid, provider, chatModel, effort);
+            entry.selection = selectionKey;
+          } catch (_) { /* 模型选择失败不阻断会话恢复，按 DSH 默认模型运行 */ }
+        }
+        try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
+        taskText = fullConvText || taskText;
+        promptContent = buildLmPromptContent(taskText, currentImages);
+        await submitPrompt(promptContent);
+        progress.report(makeTextPart('⚠️ 原 DSH 会话已不可用，已自动创建新会话并回放本次上下文。\n\n'));
+      } else {
+        throw promptErr;
+      }
+    }
     progress.report(makeTextPart('⏳ 已提交给 DeepSeek Harness（' + displayModel + (effort ? ' · 档位 ' + effort : '') + '）' + (isNewSession ? '（新会话）' : '（续聊）') + '，正在执行…\n\n'));
     console.log('[DeepSeek Harness] dsh 模型请求已提交，session=' + sid);
 
@@ -4413,7 +4573,9 @@ function registerDshModelProvider(context) {
           isUserSelectable: true,
           // toolCalling 声明为 true：Agent 模式的模型选择器只列出支持工具的模型。
           // DSH 用自己的工具执行，VS Code 传入的工具（options.tools）一律忽略、不返回工具调用，无冲突。
-          capabilities: { toolCalling: true, imageInput: false },
+          // DSH 的 DeepSeek 模型支持视觉输入：当前轮图片会作为 image part 转发给 DSH。
+          // 若某个旧版 DSH 不接受图片，请求会自动回退为纯文本并在回答中说明，不阻断对话。
+          capabilities: { toolCalling: true, imageInput: true },
           // 成本信息（对齐 vizards toModelCostInfo 字段，用合法货币串以免核心解析异常）
           priceCategory: 'low',
           ...m.cost,
@@ -4842,6 +5004,12 @@ module.exports.__internals = {
   dshEventText,
   applyDshEvents,
   replayDshAnswer,
+  lmImagesFromMessage,
+  collectCurrentLmImages,
+  lmImagesSignature,
+  buildLmPromptContent,
+  isMissingDshSessionError,
+  isDshImageRejectedError,
   sanitizeCommand,
   getHost,
   getPort,

@@ -2,6 +2,12 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.1.8 —— Copilot 桥接视觉输入与失效会话恢复
+
+- 桥接声明并支持图片输入：当前用户消息中的 PNG/JPEG/WebP/GIF 会作为 DSH prompt 的 image part 转发；仅图片提问用 `[图片]` 占位，图片内容哈希纳入重复投递去重签名。旧版 DSH 拒绝图片时自动回退为纯文本并提示，不阻断对话。
+- 失效 DSH 会话自动恢复：`session.selectModel` / `session.prompt` 返回 `session/not-found` 等会话不可用错误时，自动新建 DSH 会话、回放当前上下文、重新应用模型选择并更新聊天映射。
+- 新增图片/恢复辅助函数单测，并更新模型能力回归断言（`imageInput=true`）。
+
 ## 1.1.7 —— 模型目录兼容与面板认证恢复
 
 - 恢复新版 DSH 的 Copilot 模型目录校验。优先请求 `models/catalog`，仅在路由不存在时回退旧的 `session/modelCatalog`，不改变模型条目或选用逻辑。

@@ -235,7 +235,7 @@ function assertCatalogRequests(requests, methods) {
   ok(info.every((m) => m.family === 'dsh' && m.isUserSelectable === true && m.isBYOK === true), '门控字段齐全（模型可被选择）');
   ok(info.every((m) => m.maxInputTokens === 1000000 && m.maxOutputTokens === 393216), '上下文/输出上限对齐 DSH 模型配置（1M / 384K）');
   ok(info.every((m) => m.capabilities && m.capabilities.toolCalling === true), 'toolCalling=true（Agent 模式才会列出）');
-  ok(info.every((m) => m.capabilities.imageInput === false), 'imageInput=false（桥接当前只转发文本，不虚报图片能力）');
+  ok(info.every((m) => m.capabilities.imageInput === true), 'imageInput=true（当前轮图片会转发给 DSH，旧版拒绝时自动回退纯文本）');
   ok(info.every((m) => {
     const s = m.configurationSchema && m.configurationSchema.properties && m.configurationSchema.properties.reasoningEffort;
     return s && Array.isArray(s.enum) && s.enum.join(',') === 'none,low,high,max' && s.group === 'navigation';
