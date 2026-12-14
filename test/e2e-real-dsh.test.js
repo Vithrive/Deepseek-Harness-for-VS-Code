@@ -55,11 +55,13 @@ async function main() {
   }
 
   // ---- vscode stub（配置指向测试实例）----
+  const proxyOnly = process.env.DSH_ISSUE40_ONLY === '1';
+  let configuredUrl = DSH_URL;
   const vscodeStub = {
     workspace: {
       getConfiguration: () => ({
         get: (k, d) => {
-          if (k === 'dshPanel.url') return DSH_URL;
+          if (k === 'dshPanel.url') return configuredUrl;
           if (k === 'dshPanel.port') return PORT;
           if (k === 'dshPanel.host') return '127.0.0.1';
           return d;
@@ -135,9 +137,12 @@ async function main() {
     assert.strictEqual(directApi.status, 401, '裸 API 应 401');
 
     console.log('[4] 代理 + stdout 令牌 → 无感认证');
+    // 代理专测中，模拟用户已在外部启动 DSH，扩展只从回环设置链接读取令牌。
+    if (proxyOnly) configuredUrl = line;
     const proxy = await ensureAuthProxy();
     assert.ok(proxy, '代理应创建');
-    assert.ok(learnDshToken(line), '令牌应学习成功');
+    if (!proxyOnly) assert.ok(learnDshToken(line), '令牌应学习成功');
+    else assert.strictEqual(proxy.target(), DSH_URL, '连接基址不得包含启动令牌');
     await proxy.waitAuthed(20000);
     assert.ok(proxy.hasCookieForBase(), 'Cookie 应换发成功');
 
@@ -148,7 +153,7 @@ async function main() {
     assert.ok(index.body.length > 200, '首页应为真实前端页面');
 
     // 这项围栏断言针对 0.3.x；显式选择该模式，避免旧版 DSH 的 E2E 误报。
-    if (process.env.DSH_ISSUE40_ONLY === '1') {
+    if (proxyOnly) {
       const iframeHeaders = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'iframe' };
       const denied = await getJson(pport, '/', 'GET', null, iframeHeaders);
       assert.strictEqual(denied.status, 403, '无面板能力的跨站 iframe 应被上游拒绝');
@@ -156,6 +161,25 @@ async function main() {
       const accepted = await getJson(pport, embedded.pathname + embedded.search, 'GET', null, iframeHeaders);
       assert.strictEqual(accepted.status, 200, '持能力的跨站 iframe 应能加载真实 DSH');
       console.log('    真实 DSH 跨站 iframe：无能力 403 / 持能力 200 ✓');
+      // TCP 仍连测试代理；用不同回环 authority 模拟由 Remote-SSH 转发到客户端的端口。
+      const remoteProxy = await ext.__internals.createAuthProxy(DSH_URL, { remote: true });
+      try {
+        remoteProxy.onToken(proxy.token());
+        const clientAuthority = 'localhost:32123';
+        const clientUrl = new URL(remoteProxy.embedUrl('http://' + clientAuthority));
+        const reqPath = clientUrl.pathname + clientUrl.search;
+        const headers = { ...iframeHeaders, host: clientAuthority };
+        assert.strictEqual((await getJson(remoteProxy.port(), reqPath, 'GET', null, headers)).status, 403, '未登记的远程转发 authority 应拒绝');
+        remoteProxy.acceptClientAuthority(clientAuthority);
+        assert.strictEqual((await getJson(remoteProxy.port(), '/', 'GET', null, headers)).status, 403, '远程跨站导航无能力应拒绝');
+        assert.strictEqual((await getJson(remoteProxy.port(), reqPath, 'GET', null, headers)).status, 200, '真 DSH 应接受私有回环转发的授权面板');
+        const refusedOrigin = await getJson(remoteProxy.port(), reqPath, 'GET', null, { ...headers, origin: 'https://foreign.example.invalid' });
+        assert.strictEqual(refusedOrigin.status, 403, '跨源 Origin 仍由真实 DSH 拒绝');
+        assert.match(refusedOrigin.body, /HTTP 403.*私有回环/);
+        console.log('    真实 DSH + 模拟 Remote-SSH 私有回环转发：授权 200／原有围栏 403 ✓');
+      } finally {
+        await remoteProxy.close();
+      }
       return;
     }
 

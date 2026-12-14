@@ -2,6 +2,12 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.1.6 —— 远程设置与面板认证排障（Issues #30、#35、#37）
+
+- `dshPanel.url` 支持 VS Code 远程机器设置。在远程宿主错误返回客户端 URL、但能明确读到远程 URL 时，且无更高优先级的工作区覆盖，才回退到远程值；本地设置和 `dshPanel.host` / `dshPanel.port` 的自动启动含义不变。
+- 回环地址误填含 `token` 的认证链接时，服务地址与令牌分开处理。仅修改令牌不重建代理，令牌不会沿用到其他服务地址；认证提示优先提供「粘贴认证链接」，重启须明确确认。仍通过 DSH 官方令牌换取 Cookie，不读取签名密钥。
+- 上游认证失败时明确返回 401，不让请求悬挂；上游拒绝受管面板导航时保留 403，给出地址和远程私有端口转发的排查提示。不放宽 DSH 的 Host、Origin 或 WebSocket 信任规则。
+
 ## 1.1.5 —— 修复 DSH 0.3.0 面板跨站导航（Issue #40）
 
 - 修复 DSH 0.3.0-rc.1 中，认证代理将 VS Code iframe 导航的跨站标记转发给上游，导致面板首页返回 `403 forbidden`。

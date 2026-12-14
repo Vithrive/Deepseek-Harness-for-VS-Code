@@ -28,8 +28,10 @@ let gContext = null;
 let dshModelProviderRegistered = false;
 // dsh 0.1.2-rc 起新增 web 浏览器认证：进程启动令牌（每次重启变化，从 stdout 学习）。
 let dshLaunchToken = null;
+let dshLaunchTokenTarget = null;
 // 受管认证代理（null = 未创建或不可用：目标非回环地址、或远程场景被配置关闭）。
 let authProxy = null;
+let activeProxyConfiguredToken = null;
 // ensureAuthProxy 的并发去重：多个视图/API 同时触发时只创建一次。
 let authProxyPromise = null;
 // 老版本 dsh 不识别 --no-open 时置位（启动快速退出后自动去掉该参数重试）。
@@ -53,8 +55,24 @@ function cfg() {
   return vscode.workspace.getConfiguration();
 }
 
+function getConfiguredUrl() {
+  const config = cfg();
+  const key = 'dshPanel.url';
+  const url = config.get(key, DEFAULT_URL);
+  // 正常使用 VS Code 的合并值。个别远程宿主 inspect 已报告远程用户值，get 却仍返回客户端值。
+  // 只修复这一回退，不覆盖工作区设置，也不把混合的 globalValue 当成远程用户值。
+  if (!vscode.env?.remoteName || typeof config.inspect !== 'function') return url;
+  const values = config.inspect(key);
+  const remote = values?.globalRemoteValue;
+  if (typeof remote !== 'string' || !remote.trim() ||
+      values.workspaceValue !== undefined || values.workspaceFolderValue !== undefined ||
+      values.policyValue !== undefined || (values.globalValue !== undefined && values.globalValue !== remote)) return url;
+  const local = values.globalLocalValue;
+  return url === (local === undefined ? DEFAULT_URL : local) ? remote : url;
+}
+
 function getUrl() {
-  return cfg().get('dshPanel.url', DEFAULT_URL);
+  return splitDshTarget(getConfiguredUrl()).url;
 }
 
 // ── 配置输入净化（安全加固：以下设置项会经由 shell:true 的子进程，必须收敛到安全字符集）──
@@ -672,7 +690,7 @@ const AUTH_PROXY_STATE_KEY = 'dsh.webAuth.tokenCache';
 function isLocalLoopbackTarget() {
   try {
     const u = new URL(getUrl());
-    return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname);
+    return isLoopbackHostname(u.hostname);
   } catch {
     return false;
   }
@@ -725,6 +743,46 @@ function normAuthority(hostHeader) {
   }
 }
 
+function isLoopbackHostname(hostname) {
+  return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(hostname);
+}
+
+/** 回环认证链接的 token 不属于服务地址，不能进入 iframe 基址、错误提示或缓存键。 */
+function splitDshTarget(raw) {
+  try {
+    const u = new URL(raw);
+    if (!['http:', 'https:'].includes(u.protocol) || !isLoopbackHostname(u.hostname) || !u.searchParams.has('token')) {
+      return { url: raw, token: null };
+    }
+    const values = u.searchParams.getAll('token');
+    const token = values.length === 1 && /^[A-Za-z0-9_.-]+$/.test(values[0]) ? values[0] : null;
+    u.searchParams.delete('token');
+    return { url: !u.search && !u.hash && u.pathname === '/' && !u.username && !u.password ? u.origin : u.toString(), token };
+  } catch {
+    return { url: raw, token: null };
+  }
+}
+
+function dshAuthTargetKey(raw) {
+  try {
+    const u = new URL(splitDshTarget(raw).url);
+    u.hash = '';
+    return u.href;
+  } catch { return raw; }
+}
+
+/** 排障只展示连接端点，不展示 URL 查询、路径中的认证参数或用户名。 */
+function dshConnectionHint(raw) {
+  try {
+    const url = new URL(raw);
+    return ['http:', 'https:'].includes(url.protocol) ? url.origin : '配置的 DSH 地址';
+  } catch { return '配置的 DSH 地址'; }
+}
+
+function tokenForTarget(url) {
+  return dshLaunchTokenTarget === dshAuthTargetKey(url) ? dshLaunchToken : null;
+}
+
 /** 从认证链接或裸令牌字符串中提取 token 参数值。 */
 function extractTokenParam(input) {
   const s = String(input || '').trim();
@@ -748,21 +806,23 @@ function setDshAuthCapable(value) {
   }
 }
 
-function learnDshToken(tokenOrUrl) {
+function learnDshToken(tokenOrUrl, url = getUrl()) {
   const token = extractTokenParam(tokenOrUrl);
   if (!token) return false;
+  const target = dshAuthTargetKey(url);
   dshLaunchToken = token;
+  dshLaunchTokenTarget = target;
   if (dshAuthCapable !== true) {
     setDshAuthCapable(true);
   }
   if (gContext) {
     gContext.globalState.update(AUTH_PROXY_STATE_KEY, {
-      target: getUrl(),
+      target,
       token: token,
       ts: Date.now()
     }).then(() => {}, () => {});
   }
-  if (authProxy) authProxy.onToken(token);
+  if (authProxy && dshAuthTargetKey(authProxy.target()) === target) authProxy.onToken(token);
   return true;
 }
 
@@ -798,6 +858,11 @@ async function ensureAuthProxy() {
       authProxyPromise = null;
       await old.close().catch(() => {});
     } else {
+      const configured = splitDshTarget(getConfiguredUrl());
+      if (configured.token !== activeProxyConfiguredToken) {
+        activeProxyConfiguredToken = configured.token;
+        if (configured.token) authProxy.onToken(configured.token, authProxy.token());
+      }
       return authProxy;
     }
   }
@@ -820,15 +885,24 @@ async function ensureAuthProxy() {
         }
       } catch { /* 忽略缓存读取失败 */ }
     }
-    if (!dshLaunchToken && gContext) {
+    const url = proxy.target();
+    let cachedToken = null;
+    if (gContext) {
       try {
         const cache = gContext.globalState.get(AUTH_PROXY_STATE_KEY);
-        if (cache && cache.target === getUrl() && cache.token) {
-          dshLaunchToken = cache.token;
+        if (cache && dshAuthTargetKey(cache.target) === dshAuthTargetKey(url) && typeof cache.token === 'string') {
+          cachedToken = cache.token;
         }
       } catch { /* 忽略缓存读取失败 */ }
     }
-    if (dshLaunchToken) proxy.onToken(dshLaunchToken);
+    const configured = splitDshTarget(getConfiguredUrl());
+    const explicitToken = dshAuthTargetKey(configured.url) === dshAuthTargetKey(url) ? configured.token : null;
+    activeProxyConfiguredToken = explicitToken;
+    // stdout / 用户刚粘贴的令牌优先。配置地址里若残留旧令牌，不覆盖已知可用的 Cookie。
+    const learned = tokenForTarget(url);
+    if (learned) proxy.onToken(learned);
+    else if (explicitToken) proxy.onToken(explicitToken, cachedToken);
+    else if (cachedToken) proxy.onToken(cachedToken);
     return proxy;
   })();
   const result = await authProxyPromise;
@@ -866,7 +940,7 @@ function createAuthProxy(targetUrl, options) {
     const embedParam = '__dsh_vscode_embed';
     const clientAuthorities = new Set(); // 已转发给客户端的 authority（远程模式白名单）
     const cookies = new Map(); // authority -> 'name=value'
-    const exchanges = new Map(); // authority -> Promise（并发去重）
+    const exchanges = new Map(); // authority -> { token, promise }（同一令牌并发去重）
     let token = null;
     let port = 0;
 
@@ -886,14 +960,15 @@ function createAuthProxy(targetUrl, options) {
     /** 为指定 authority 换发 Cookie（GET /?token=，Host 指向代理自身 authority）。 */
     function exchangeFor(authority) {
       const key = normAuthority(authority) || String(authority);
-      if (!token) return Promise.resolve(null);
+      const exchangeToken = token;
+      if (!exchangeToken) return Promise.resolve(null);
       const inFlight = exchanges.get(key);
-      if (inFlight) return inFlight;
+      if (inFlight && inFlight.token === exchangeToken) return inFlight.promise;
       const p = new Promise((done) => {
         const req = http.request({
           hostname: target.hostname,
           port: targetPort,
-          path: '/?token=' + encodeURIComponent(token),
+          path: '/?token=' + encodeURIComponent(exchangeToken),
           method: 'GET',
           headers: { host: key, connection: 'close', accept: '*/*' }
         }, (res) => {
@@ -906,24 +981,28 @@ function createAuthProxy(targetUrl, options) {
             const semi = raw.indexOf(';');
             if (eq > 0 && (semi < 0 || semi > eq)) cookieValue = raw.slice(0, semi < 0 ? raw.length : semi).trim();
           }
+          if (token !== exchangeToken) return done(null);
           if (cookieValue) cookies.set(key, cookieValue);
           done(cookieValue);
         });
         req.on('error', () => done(null));
         req.setTimeout(5000, () => req.destroy(new Error('auth exchange timeout')));
         req.end();
-      }).finally(() => exchanges.delete(key));
-      exchanges.set(key, p);
+      }).finally(() => {
+        if (exchanges.get(key)?.promise === p) exchanges.delete(key);
+      });
+      exchanges.set(key, { token: exchangeToken, promise: p });
       return p;
     }
 
     /** 令牌到位后为两个本机来源静默预换 Cookie。 */
     async function preAuth() {
-      if (!token) return;
-      await Promise.all([
+      if (!token) return false;
+      const [baseCookie] = await Promise.all([
         exchangeFor(`127.0.0.1:${port}`),
         exchangeFor(`localhost:${port}`)
-      ]).catch(() => {});
+      ]);
+      return !!baseCookie;
     }
 
     /** 无 Cookie 时的鉴权探测：直接访问上游首页的状态码（401 = 需认证）。 */
@@ -983,11 +1062,11 @@ function createAuthProxy(targetUrl, options) {
       const authority = normAuthority(req.headers.host);
       const validAuthority = remoteMode ? clientAuthorities.has(authority)
         : authority === `127.0.0.1:${port}` || authority === `localhost:${port}`;
-      const allowed = validAuthority && url.pathname === '/' && keys.length === 1
+      const panelDocument = validAuthority && url.pathname === '/' && keys.length === 1
         && supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)
-        && req.method === 'GET' && req.headers['sec-fetch-site'] === 'cross-site'
-        && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'iframe';
-      return { allowed, hasParam: true, path: url.pathname + url.search };
+        && req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'iframe';
+      const allowed = panelDocument && req.headers['sec-fetch-site'] === 'cross-site';
+      return { allowed, panelDocument, hasParam: true, path: url.pathname + url.search };
     }
 
     /** 清理 hop-by-hop 头，注入 Host/Cookie 后转发。 */
@@ -1015,6 +1094,11 @@ function createAuthProxy(targetUrl, options) {
         const fresh = await exchangeFor(authority);
         if (fresh && fresh !== cookie) status = await attempt(fresh);
       }
+      // 上游 401 在第一次转发时被截获以重试；最终仍失败必须结束响应，否则面板一直空白。
+      if (status === 401 && !res.headersSent) {
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+        res.end('DeepSeek Harness：认证已失效或尚未完成（HTTP 401）。请刷新面板并粘贴当前实例的认证链接；无需重启服务。');
+      }
       return status;
 
       function attempt(cookieValue) {
@@ -1033,6 +1117,16 @@ function createAuthProxy(targetUrl, options) {
               if (ures.statusCode === 401) {
                 ures.resume();
                 finish(401);
+                return;
+              }
+              if (ures.statusCode === 403 && embed.panelDocument) {
+                // 不修改 Host / Origin 信任规则；只向本扩展授权的主页面解释真实上游拒绝。
+                ures.resume();
+                res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+                res.end('DeepSeek Harness：DSH 拒绝了面板请求（HTTP 403）。' + (remoteMode
+                  ? '请核对 Remote 设置中的 DSH 地址、实际监听端口及 VS Code 的私有回环端口转发；不要关闭 DSH 的来源校验。'
+                  : '请核对 DSH 地址和版本，再刷新面板。'));
+                finish(403);
                 return;
               }
               const outHeaders = { ...ures.headers };
@@ -1198,7 +1292,16 @@ function createAuthProxy(targetUrl, options) {
             return targetUrl;
           }
         },
-        onToken: (t) => { token = t; preAuth().catch(() => {}); },
+        onToken: (t, fallback) => {
+          token = t;
+          preAuth().then((authenticated) => {
+            // 配置里可能残留重启前的链接。只在本次换发失败且尚无更新令牌时试缓存。
+            if (!authenticated && token === t && fallback && fallback !== t) {
+              token = fallback;
+              return preAuth();
+            }
+          }).catch(() => {});
+        },
         exchangeFor,
         probeIndexStatus,
         probeSelf,
@@ -1285,6 +1388,11 @@ async function resolvePanelTarget(isTab) {
     // 401 时返回引导（老版本 dsh 无认证则照旧直连）。
     const status = proxy ? await proxy.probeIndexStatus() : await probeDirectIndexStatus();
     if (status === 401) return { unauthorized: true };
+    // 非受管的部署可能对 Node 探针和浏览器采取不同策略，不以探针 403 代替实际导航。
+    if (proxy && status === 403) return {
+      forwardFailed: true,
+      reason: 'DSH 拒绝了面板连接（HTTP 403）。请检查 DSH 的来源信任规则和转发地址；不要关闭安全检查。'
+    };
   }
   // 真远程（Remote-SSH / Dev Containers）：把「宿主可达」的地址经 asExternalUri
   // 转发成「客户端可达」的地址，webview iframe 才能加载。
@@ -1309,7 +1417,7 @@ async function resolvePanelTarget(isTab) {
 
 /**
  * 认证引导（免打扰策略：仅在确认 401 且无法静默认证时触发，且带 3 分钟冷却）：
- * 提供两个动作——由扩展受管重启 dsh（自动认证，推荐），或粘贴 dsh web 打印的认证链接。
+ * 优先提供不中断服务的粘贴流程；重启仍需显式选择及确认。
  * @param {boolean} isTab
  */
 function maybeGuideAuth(isTab) {
@@ -1317,15 +1425,21 @@ function maybeGuideAuth(isTab) {
   if (now - lastAuthPromptAt < 3 * 60 * 1000) return;
   lastAuthPromptAt = now;
   const hasProxy = !!authProxy; // 无代理 = 真远程/非回环：给浏览器认证出路
+  const restartAction = '重启并接管 dsh web…';
   const actions = hasProxy
-    ? ['重启并自动认证（推荐）', '粘贴认证链接']
+    ? ['粘贴认证链接', restartAction]
     : ['在浏览器中打开（携带令牌）', '粘贴认证链接'];
   const message = hasProxy
     ? '新版 dsh web 启用了浏览器认证，当前实例不是由本窗口启动，无法静默认证。'
     : '新版 dsh web 需要浏览器认证，当前 Remote/非回环场景无法在面板内自动代理认证。';
   vscode.window.showWarningMessage(message, ...actions).then(async (choice) => {
     if (!choice) return;
-    if (choice === '重启并自动认证（推荐）') {
+    if (choice === restartAction) {
+      const confirmed = await vscode.window.showWarningMessage(
+        '重启会中断正在使用此 dsh web 的浏览器、VS Code 窗口和任务。要继续吗？',
+        { modal: true }, '重启'
+      );
+      if (confirmed !== '重启') return;
       const ok = await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
         title: '正在重启 dsh web 以完成自动认证…',
@@ -1396,10 +1510,13 @@ async function resolveBrowserUrl() {
   const proxy = await ensureAuthProxy();
   if (proxy && proxy.token()) {
     url = proxy.authenticatedUrl();
-  } else if (dshLaunchToken) {
+  } else {
+    const configured = splitDshTarget(getConfiguredUrl());
+    const token = tokenForTarget(url) || (dshAuthTargetKey(configured.url) === dshAuthTargetKey(url) ? configured.token : null);
+    if (!token) return toClientUrl(url);
     try {
       const u = new URL(url);
-      u.searchParams.set('token', dshLaunchToken);
+      u.searchParams.set('token', token);
       url = u.toString();
     } catch { /* 保持裸地址 */ }
   }
@@ -1441,6 +1558,7 @@ async function startDsh() {
   //   a) 单个存在的可执行文件（带空格目录，含官网桌面版内置 dsh.cmd）→ 整体加引号；
   //   b) 多 token 命令行前缀（如 "node C:\x\dsh.js"）→ 原样透传由 shell 分词（≤0.8.33 行为）。
   const cmdText = shellCommandText(inv.cmd);
+  const startupUrl = getUrl();
   const child = spawn(cmdText, args, {
     cwd: getWorkspaceDir(),
     shell: process.platform === 'win32',
@@ -1448,7 +1566,7 @@ async function startDsh() {
     stdio: ['ignore', 'pipe', 'pipe']
   });
   managedChild = child;
-  attachDshOutputReader(child);
+  attachDshOutputReader(child, startupUrl);
 
   child.on('error', (err) => {
     if (activeView) {
@@ -1493,8 +1611,9 @@ async function dshWebSupportsNoOpen(inv) {
  * - 不带令牌的行说明当前 dsh 无 web 认证（老版本），记 dshAuthCapable=false。
  * stderr 仅记录日志便于排障。
  * @param {import('child_process').ChildProcess} child
+ * @param {string} startupUrl 启动时的目标地址；设置变化后不把旧进程的令牌发给新目标
  */
-function attachDshOutputReader(child) {
+function attachDshOutputReader(child, startupUrl) {
   let buf = '';
   const onData = (chunk) => {
     buf += chunk.toString('utf8');
@@ -1506,7 +1625,7 @@ function attachDshOutputReader(child) {
       if (m) {
         dshBootAnnouncedAt = Date.now();
         if (extractTokenParam(m[1])) {
-          learnDshToken(m[1]);
+          learnDshToken(m[1], startupUrl);
         } else if (dshAuthCapable !== true) {
           setDshAuthCapable(false); // 老版 dsh：URL 无 token 参数
         }
@@ -2765,10 +2884,13 @@ async function preparePanelHtml(isTab) {
 
   const ok = await ensureRunningOnce();
   if (!ok) {
+    const endpoint = dshConnectionHint(getUrl());
     return {
       ok: false,
       kind: 'unreachable',
-      reason: `无法连接 ${getUrl()}，且自动启动未成功（或已关闭自动启动）。`
+      reason: `无法连接 ${endpoint}，且自动启动未成功（或已关闭自动启动）。` + (needsPortForwarding()
+        ? '请在 VS Code 的 Remote 设置中核对 dshPanel.url 与远程 DSH 实际监听地址；若使用自动启动，也请核对 dshPanel.port。'
+        : '')
     };
   }
 
@@ -2788,7 +2910,7 @@ async function preparePanelHtml(isTab) {
       kind: 'unauthorized',
       reason: hasProxy
         ? 'dsh web 新版启用了浏览器认证，当前实例不是由本窗口启动，无法静默认证。' +
-          '点击面板顶部的「重启 dsh web」，由扩展接管并自动完成认证。'
+          '请在通知中粘贴当前实例打印的认证链接，无需重启服务。'
         : 'dsh web 新版需要浏览器认证，当前 Remote/非回环场景无法在面板内自动代理认证。' +
           '请查看通知：在浏览器中打开携带令牌的链接完成认证，或粘贴 dsh web 打印的认证链接。'
     };
@@ -2808,17 +2930,22 @@ async function render(view) {
     view.webview.html = buildSuspendedHtml();
     return;
   }
-  view.description = getUrl();
+  view.description = dshConnectionHint(getUrl());
   view.webview.html = buildLoadingHtml();
-  const r = await preparePanelHtml(false);
+  let r;
+  try {
+    r = await preparePanelHtml(false);
+  } catch {
+    r = { ok: false, kind: 'unloadable', reason: '面板加载失败。请核对 DSH 地址及远程端口转发后刷新。' };
+  }
   // await 期间视图可能已被关闭；只有仍是当前活动视图时才继续渲染。
-  if (activeView !== view) return;
+  if (activeView !== view || activeTab) return;
   if (!r.ok) {
     view.description = r.kind === 'not-installed' ? '未安装 dsh' : (r.kind === 'unloadable' ? '无法加载' : '未连接');
     view.webview.html = buildErrorHtml(r.reason);
     return;
   }
-  view.description = getUrl();
+  view.description = dshConnectionHint(getUrl());
   view.webview.html = r.html;
 }
 
@@ -4551,7 +4678,12 @@ function activate(context) {
         view.webview.html = buildErrorHtml('dsh web 需要浏览器认证，且当前实例无法静默认证。请查看通知提示完成接管或粘贴认证链接。');
         return;
       }
-      view.description = getUrl();
+      if (target.forwardFailed) {
+        view.description = '无法加载';
+        view.webview.html = buildErrorHtml(target.reason);
+        return;
+      }
+      view.description = dshConnectionHint(getUrl());
       try {
         view.webview.html = buildIframeHtml(target.displayUrl, getFontScale(), fileLinkAction());
       } catch (e) {
@@ -4703,5 +4835,6 @@ module.exports.__internals = {
   authProxyWanted,
   resolvePanelTarget,
   resolveBrowserUrl,
-  probeDirectIndexStatus
+  probeDirectIndexStatus,
+  getUrl
 };
